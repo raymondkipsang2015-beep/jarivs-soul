@@ -1,0 +1,6 @@
+{
+  "name": "Jarvis-Soul",
+  "description": "An interactive 3D AI companion with live voice, screen vision, customizable SOUL.md personality, persistent MEMORY.md vault, extensible Skill Forge, and self-diagnostics.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
