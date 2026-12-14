@@ -1,5 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowUp, ImagePlus, Trash2, Volume2, ExternalLink, X } from 'lucide-react';
+import {
+  ArrowUp,
+  ImagePlus,
+  Trash2,
+  Volume2,
+  ExternalLink,
+  X,
+  ChevronDown,
+  ChevronRight,
+  CheckCircle2,
+  Clock,
+  XCircle,
+  GitBranch,
+} from 'lucide-react';
 import { ChatMessage, PresenceState } from '../types/jarvis';
 
 interface ChatPanelProps {
@@ -15,6 +28,7 @@ interface ChatPanelProps {
   ) => Promise<void>;
   onSpeakText: (text: string) => Promise<void>;
   onClearHistory: () => void;
+  onInspectPipelineRun?: (runId?: string) => void;
   soulName: string;
 }
 
@@ -35,6 +49,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   onSendMessage,
   onSpeakText,
   onClearHistory,
+  onInspectPipelineRun,
   soulName,
 }) => {
   const [input, setInput] = useState('');
@@ -44,8 +59,14 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     preview: string;
   } | null>(null);
   const [sending, setSending] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [expandedMsgSteps, setExpandedMsgSteps] = useState<Record<string, boolean>>({});
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const toggleMsgSteps = (msgId: string) => {
+    setExpandedMsgSteps((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
+  };
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -64,6 +85,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     setSending(true);
     setInput('');
     setAttachment(null);
+    setAttachError(null);
     try {
       await onSendMessage(trimmed || 'Inspect the current visual frame.', finalAttachment);
     } finally {
@@ -73,7 +95,14 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    setAttachError(null);
+    const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+    if (file.size > MAX_IMAGE_BYTES) {
+      setAttachError('Image attachment exceeds the 10 MB limit.');
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       const result = String(reader.result || '');
@@ -87,8 +116,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         });
       }
     };
+    reader.onerror = () => {
+      setAttachError('Failed to read the selected image file.');
+    };
     reader.readAsDataURL(file);
-    e.target.value = '';
   };
 
   return (
@@ -128,8 +159,12 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
               {STARTER_PROMPTS.map((prompt) => (
                 <button
                   key={prompt}
-                  onClick={() => void onSendMessage(prompt, null)}
-                  className="w-full text-left px-3.5 py-2.5 text-xs text-slate-300 hover:text-white bg-[#141B28] hover:bg-[#192233] border border-white/10 rounded-lg transition-colors cursor-pointer"
+                  disabled={sending || presenceState === 'thinking'}
+                  onClick={() => {
+                    if (sending || presenceState === 'thinking') return;
+                    void onSendMessage(prompt, null);
+                  }}
+                  className="w-full text-left px-3.5 py-2.5 text-xs text-slate-300 hover:text-white bg-[#141B28] hover:bg-[#192233] disabled:opacity-45 disabled:pointer-events-none border border-white/10 rounded-lg transition-colors cursor-pointer"
                 >
                   {prompt}
                 </button>
@@ -175,10 +210,114 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                     )}
                     <div>{msg.content}</div>
 
-                    {msg.toolSummary && (
-                      <div className="mt-2.5 pt-2 border-t border-white/10 text-xs font-mono text-emerald-400">
-                        {msg.toolSummary}
+                    {msg.steps && msg.steps.length > 0 ? (
+                      <div className="mt-2.5 pt-2.5 border-t border-white/10 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => toggleMsgSteps(msg.id)}
+                            className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                          >
+                            {expandedMsgSteps[msg.id] ? (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            )}
+                            <span className="tabular-nums">
+                              {expandedMsgSteps[msg.id] ? 'Hide' : 'View'} Execution Steps (
+                              {msg.steps.length})
+                            </span>
+                          </button>
+
+                          {msg.pipelineRunId && onInspectPipelineRun && (
+                            <button
+                              type="button"
+                              onClick={() => onInspectPipelineRun(msg.pipelineRunId)}
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-300 hover:text-amber-200 underline underline-offset-2 cursor-pointer"
+                            >
+                              <GitBranch className="w-3 h-3" />
+                              <span>Inspect 12-Stage Pipeline</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {expandedMsgSteps[msg.id] && (
+                          <div className="bg-[#090C12] border border-white/10 rounded-lg divide-y divide-white/10">
+                            {msg.steps.map((step) => (
+                              <div key={step.step} className="p-2.5 space-y-1.5 text-xs">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    {step.status === 'completed' ? (
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                    ) : step.status === 'awaiting_approval' ? (
+                                      <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                    ) : (
+                                      <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                                    )}
+                                    <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                                      {String(step.step).padStart(2, '0')}.
+                                    </span>
+                                    <span className="font-medium text-slate-100 truncate">
+                                      {step.title}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-2 text-[11px] text-slate-400 tabular-nums shrink-0">
+                                    <span>
+                                      {step.status === 'awaiting_approval'
+                                        ? 'Awaiting Approval'
+                                        : step.status === 'error'
+                                          ? 'Error'
+                                          : 'Completed'}
+                                    </span>
+                                    {typeof step.durationMs === 'number' && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="font-mono">{step.durationMs}ms</span>
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {step.detail && (
+                                  <p className="text-[11px] text-slate-300 leading-relaxed pl-5">
+                                    {step.detail}
+                                  </p>
+                                )}
+
+                                {step.input && Object.keys(step.input).length > 0 && (
+                                  <pre className="ml-5 p-2 bg-[#10151F] border border-white/10 rounded text-[10px] font-mono text-slate-400 overflow-x-auto max-h-24">
+                                    Input: {JSON.stringify(step.input, null, 2)}
+                                  </pre>
+                                )}
+
+                                {step.output !== undefined && (
+                                  <pre className="ml-5 p-2 bg-[#10151F] border border-white/10 rounded text-[10px] font-mono text-emerald-300/90 overflow-x-auto max-h-28">
+                                    Output: {JSON.stringify(step.output, null, 2)}
+                                  </pre>
+                                )}
+
+                                {step.pipelineRunId && onInspectPipelineRun && (
+                                  <div className="pl-5 pt-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => onInspectPipelineRun(step.pipelineRunId)}
+                                      className="text-[11px] text-amber-300 hover:text-amber-200 underline underline-offset-2 cursor-pointer"
+                                    >
+                                      Open All 12 Stages in Skill Forge
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
+                    ) : (
+                      msg.toolSummary && (
+                        <div className="mt-2.5 pt-2 border-t border-white/10 text-xs font-mono text-emerald-400">
+                          {msg.toolSummary}
+                        </div>
+                      )
                     )}
 
                     {msg.sources && msg.sources.length > 0 && (
@@ -203,13 +342,25 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                   </div>
 
                   {!isUser && (
-                    <button
-                      onClick={() => void onSpeakText(msg.content)}
-                      className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-amber-400 transition-colors cursor-pointer"
-                    >
-                      <Volume2 className="w-3 h-3" />
-                      <span>Read aloud</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        onClick={() => void onSpeakText(msg.content)}
+                        className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-amber-400 transition-colors cursor-pointer"
+                      >
+                        <Volume2 className="w-3 h-3" />
+                        <span>Read aloud</span>
+                      </button>
+                      {msg.providerMeta && (
+                        <span className="text-[11px] font-mono text-slate-500">
+                          {msg.providerMeta.label} · {msg.providerMeta.model} · {msg.providerMeta.latencyMs}ms
+                          {msg.providerMeta.fallbackFrom.length > 0 && (
+                            <span className="text-amber-400/90 ml-1.5">
+                              (fallback from {msg.providerMeta.fallbackFrom.map((f) => f.provider).join(' → ')})
+                            </span>
+                          )}
+                        </span>
+                      )}
+                    </div>
                   )}
                 </div>
               );
@@ -248,6 +399,19 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         onSubmit={(e) => void handleSubmit(e)}
         className="p-3.5 border-t border-white/10 bg-[#0B0F17] shrink-0 space-y-2.5"
       >
+        {attachError && (
+          <div className="flex items-center justify-between px-3 py-1.5 bg-rose-500/15 border border-rose-500/35 rounded-lg text-xs text-rose-200">
+            <span>{attachError}</span>
+            <button
+              type="button"
+              onClick={() => setAttachError(null)}
+              className="text-rose-300 hover:text-white ml-2 cursor-pointer"
+              aria-label="Dismiss attachment error"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
         {attachment && (
           <div className="flex items-center justify-between px-3 py-2 bg-[#141B28] border border-white/10 rounded-lg">
             <div className="flex items-center gap-2.5">

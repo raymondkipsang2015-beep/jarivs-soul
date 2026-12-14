@@ -6,16 +6,20 @@ import {
   createMemory,
   createSkillDoc,
   createTaskDoc,
+  deleteDesktopTaskDoc,
   deleteMessageDoc,
   ensureUserAnchor,
+  loadDesktopTasks,
   loadMemories,
   loadMessages,
   loadSkills,
   loadSoulConfig,
   loadTasks,
+  PersistedDesktopTask,
   removeMemory,
   removeSkillDoc,
   removeTaskDoc,
+  saveDesktopTaskDoc,
   saveMessageDoc,
   saveSoulConfig,
   signInWithGoogle,
@@ -24,8 +28,13 @@ import {
   toggleSkillDoc,
 } from './lib/firebase';
 import { float32ToPcm16Base64, PcmAudioPlayer } from './lib/liveAudio';
+import { playErrorWarningBeep } from './lib/orbAudio';
+import { NeuralOrbCanvas } from './components/NeuralOrbCanvas';
+import { OrbCompactMenuWindow } from './components/OrbCompactMenuWindow';
 import { SoulCoreViewport } from './components/SoulCoreViewport';
 import { ChatPanel } from './components/ChatPanel';
+import { DesktopAgentBar } from './components/DesktopAgentBar';
+import { DesktopAgentPanel } from './components/DesktopAgentPanel';
 import { SoulMemoryPanel } from './components/SoulMemoryPanel';
 import { SkillForgePanel } from './components/SkillForgePanel';
 import { DiagnosticsPanel } from './components/DiagnosticsPanel';
@@ -33,13 +42,22 @@ import {
   ChatMessage,
   DEFAULT_SKILLS,
   DEFAULT_SOUL,
+  DesktopRuntimeStatus,
+  DesktopTaskRecord,
   DiagnosticSnapshot,
+  ExecutionStep,
   ForgedSkill,
   GroundingSource,
+  LaunchTelemetryRecord,
   MemoryCategory,
   MemoryEntry,
+  OrbLifecycleEvent,
+  OrbMenuCommand,
+  OrbSettings,
+  OrbStateSnapshot,
   PipelineRun,
   PresenceState,
+  ProviderMeta,
   RobotActionCommand,
   RobotCommandRequest,
   SkillPermissionKey,
@@ -50,7 +68,32 @@ import {
   WorkspaceTimer,
 } from './types/jarvis';
 
-type ActiveTab = 'companion' | 'soul' | 'skills' | 'diagnostics';
+const DEFAULT_ORB_SETTINGS: OrbSettings = {
+  enabled: true,
+  sizePx: 75,
+  position: null,
+  alwaysOnTop: true,
+  quality: 'BALANCED',
+  intensity: 1,
+  reducedMotion: false,
+  warningSoundEnabled: true,
+  warningVolume: 0.35,
+  webPreviewVisible: false,
+};
+
+const DEFAULT_ORB_STATE: OrbStateSnapshot = {
+  state: 'idle',
+  priorityRank: 7,
+  secondarySpeaking: false,
+  audioLevel: 0,
+  activeOperationLabel: 'Ready',
+  activeOperationId: null,
+  errorSequence: 0,
+  activeCounts: { error: 0, desktop: 0, skill: 0, speaking: 0, listening: 0, thinking: 0 },
+  updatedAt: new Date().toISOString(),
+};
+
+type ActiveTab = 'companion' | 'desktop' | 'soul' | 'skills' | 'diagnostics';
 
 const LS_KEYS = {
   soul: 'jarvis_soul_v1_config',
@@ -58,6 +101,7 @@ const LS_KEYS = {
   skills: 'jarvis_soul_v1_skills',
   tasks: 'jarvis_soul_v1_tasks',
   messages: 'jarvis_soul_v1_messages',
+  desktopTasks: 'jarvis_soul_v1_desktop_tasks',
 };
 
 function makeId(prefix: string): string {
@@ -72,6 +116,53 @@ function readLocal<T>(key: string, fallback: T): T {
   } catch {
     return fallback;
   }
+}
+
+function writeLocal(key: string, value: unknown): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage quota or private-mode restriction errors
+  }
+}
+
+function persistMessagesLocal(msgs: ChatMessage[]): void {
+  const sanitized = msgs.slice(-60).map((m) =>
+    m.imagePreview && m.imagePreview.length > 2048
+      ? { ...m, imagePreview: undefined }
+      : m,
+  );
+  writeLocal(LS_KEYS.messages, sanitized);
+}
+
+async function safeReadJson<T extends object = Record<string, unknown>>(
+  res: Response,
+): Promise<T & { error?: string }> {
+  try {
+    const text = await res.text();
+    if (!text) return {} as T & { error?: string };
+    return JSON.parse(text) as T & { error?: string };
+  } catch {
+    return {} as T & { error?: string };
+  }
+}
+
+function formatUiError(err: unknown, fallback: string): string {
+  if (!(err instanceof Error)) return fallback;
+  const msg = err.message?.trim();
+  if (!msg) return fallback;
+  if (msg.startsWith('{') && msg.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(msg) as { error?: string; operationType?: string };
+      if (parsed.error && /permission|insufficient/i.test(parsed.error)) {
+        return 'Permission denied syncing workspace. Check your account verification and permissions.';
+      }
+      if (parsed.error) return parsed.error;
+    } catch {
+      // fall through to raw message
+    }
+  }
+  return msg;
 }
 
 export default function App() {
@@ -97,9 +188,34 @@ export default function App() {
   const [diagnosticSnapshot, setDiagnosticSnapshot] = useState<DiagnosticSnapshot | null>(null);
   const [workspaceTimer, setWorkspaceTimer] = useState<WorkspaceTimer | null>(null);
   const [activePipelineRun, setActivePipelineRun] = useState<PipelineRun | null>(null);
+  const [pipelineRuns, setPipelineRuns] = useState<PipelineRun[]>([]);
   const [robotCommands, setRobotCommands] = useState<RobotCommandRequest[]>([]);
+  const [desktopStatus, setDesktopStatus] = useState<DesktopRuntimeStatus | null>(null);
+  const [desktopTasksHistory, setDesktopTasksHistory] = useState<PersistedDesktopTask[]>(() =>
+    readLocal(LS_KEYS.desktopTasks, []),
+  );
+  const [orbState, setOrbState] = useState<OrbStateSnapshot>(DEFAULT_ORB_STATE);
+  const [orbSettings, setOrbSettings] = useState<OrbSettings>(DEFAULT_ORB_SETTINGS);
+  const [webOrbMenuOpen, setWebOrbMenuOpen] = useState(false);
+  const [webOrbPos, setWebOrbPos] = useState<{ x: number; y: number } | null>(null);
+  const isElectron = Boolean(
+    (window as unknown as { jarvisOrb?: { isElectron?: boolean } }).jarvisOrb?.isElectron,
+  );
+
+  const liveTurnStepsRef = useRef<ExecutionStep[]>([]);
+  const lastSavedDesktopSigRef = useRef<Map<string, string>>(new Map());
+  const orbStateRef = useRef<OrbStateSnapshot>(DEFAULT_ORB_STATE);
+  orbStateRef.current = orbState;
+  const orbSettingsRef = useRef<OrbSettings>(DEFAULT_ORB_SETTINGS);
+  orbSettingsRef.current = orbSettings;
+  const lastOrbErrorSeqRef = useRef<number>(0);
+  const lastAudioEmitAtRef = useRef<number>(0);
+  const liveSpeechOpIdRef = useRef<string | null>(null);
+  const liveSpeechSilentSinceRef = useRef<number>(0);
+  const ttsSpeechOpIdRef = useRef<string | null>(null);
 
   const audioLevelRef = useRef<number>(0);
+  const liveSessionTokenRef = useRef<number>(0);
   const playerRef = useRef<PcmAudioPlayer | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
@@ -124,37 +240,288 @@ export default function App() {
   useEffect(() => {
     soulRef.current = soul;
     if (!user) {
-      localStorage.setItem(LS_KEYS.soul, JSON.stringify(soul));
+      writeLocal(LS_KEYS.soul, soul);
     }
   }, [soul, user]);
 
   useEffect(() => {
-    if (!user) localStorage.setItem(LS_KEYS.memories, JSON.stringify(memories));
+    if (!user) writeLocal(LS_KEYS.memories, memories);
   }, [memories, user]);
 
   useEffect(() => {
-    if (!user) localStorage.setItem(LS_KEYS.skills, JSON.stringify(skills));
+    if (!user) writeLocal(LS_KEYS.skills, skills);
   }, [skills, user]);
 
   useEffect(() => {
-    if (!user) localStorage.setItem(LS_KEYS.tasks, JSON.stringify(tasks));
+    if (!user) writeLocal(LS_KEYS.tasks, tasks);
   }, [tasks, user]);
 
   useEffect(() => {
-    if (!user) localStorage.setItem(LS_KEYS.messages, JSON.stringify(messages));
+    if (!user) persistMessagesLocal(messages);
   }, [messages, user]);
+
+  useEffect(() => {
+    if (!user) writeLocal(LS_KEYS.desktopTasks, desktopTasksHistory);
+  }, [desktopTasksHistory, user]);
+
+  const syncDesktopTaskToVault = useCallback(async (task: DesktopTaskRecord) => {
+    const stepsSummary = task.steps
+      .map((s) => `${s.index}. [${s.status}] ${s.title}${s.verificationSummary ? ` (${s.verificationSummary})` : ''}`)
+      .join('\n')
+      .slice(0, 4000);
+    const recoverySummary = task.recoveryLog
+      .map((r) => `${r.failureKind} #${r.attempt}: ${r.strategyApplied}`)
+      .join('\n')
+      .slice(0, 2000);
+    const persisted: PersistedDesktopTask = {
+      id: task.id,
+      goal: task.goal,
+      status: task.status,
+      phase: task.phase,
+      activeApp: task.activeApp,
+      activeWindowTitle: task.activeWindowTitle,
+      stepsSummary: stepsSummary || undefined,
+      recoverySummary: recoverySummary || undefined,
+      outcomeSummary: task.outcomeSummary,
+      error: task.error,
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt,
+    };
+
+    const sig = `${task.status}:${task.phase}:${task.steps.length}:${task.recoveryLog.length}:${task.outcomeSummary || ''}:${task.error || ''}`;
+    if (lastSavedDesktopSigRef.current.get(task.id) === sig) return;
+    lastSavedDesktopSigRef.current.set(task.id, sig);
+
+    setDesktopTasksHistory((prev) => [
+      persisted,
+      ...prev.filter((item) => item.id !== persisted.id),
+    ].slice(0, 30));
+
+    if (userRef.current && (task.status !== 'running' || task.steps.length === 1)) {
+      await saveDesktopTaskDoc(userRef.current.uid, persisted).catch(() => undefined);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetch('/api/desktop/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: DesktopRuntimeStatus | null) => {
+        if (data) setDesktopStatus(data);
+      })
+      .catch(() => undefined);
+
+    const es = new EventSource('/api/desktop/stream');
+    es.onmessage = (event) => {
+      try {
+        const parsed = JSON.parse(event.data) as {
+          status?: DesktopRuntimeStatus;
+          task?: DesktopTaskRecord;
+        };
+        if (parsed.status) {
+          setDesktopStatus(parsed.status);
+          if (parsed.status.activeTask?.status === 'running') {
+            setPresenceState('executing');
+          } else if (parsed.status.activeTask && parsed.status.activeTask.status !== 'awaiting_approval') {
+            setPresenceState((curr) => (curr === 'executing' ? 'idle' : curr));
+          }
+        }
+        if (parsed.task) {
+          void syncDesktopTaskToVault(parsed.task);
+        }
+      } catch {
+        // ignore malformed SSE chunk
+      }
+    };
+
+    const desktopApi = (window as unknown as {
+      jarvisDesktop?: {
+        onEmergencyStop?: (cb: (payload: { reason?: string }) => void) => () => void;
+      };
+    }).jarvisDesktop;
+    const unsubElectronStop = desktopApi?.onEmergencyStop?.((payload) => {
+      void fetch('/api/desktop/emergency-stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: payload?.reason || 'Electron global emergency stop' }),
+      }).catch(() => undefined);
+    });
+
+    return () => {
+      es.close();
+      unsubElectronStop?.();
+    };
+  }, [syncDesktopTaskToVault]);
+
+  const emitOrbEvent = useCallback((event: OrbLifecycleEvent) => {
+    void fetch('/api/orb/event', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(event),
+    }).catch(() => undefined);
+  }, []);
+
+  const handleUpdateOrbSettings = useCallback(async (patch: Partial<OrbSettings>) => {
+    const orbApi = (window as unknown as {
+      jarvisOrb?: { updateSettings?: (p: Partial<OrbSettings>) => Promise<OrbSettings> };
+    }).jarvisOrb;
+    if (orbApi?.updateSettings) {
+      const updated = await orbApi.updateSettings(patch);
+      if (updated) setOrbSettings(updated);
+      return;
+    }
+    const res = await fetch('/api/orb/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (res.ok) {
+      const data = await safeReadJson<{ settings?: OrbSettings }>(res);
+      if (data.settings) setOrbSettings(data.settings);
+    }
+  }, []);
+
+  const handleResetOrbPosition = useCallback(async () => {
+    setWebOrbPos(null);
+    const orbApi = (window as unknown as {
+      jarvisOrb?: { resetPosition?: () => Promise<OrbSettings> };
+    }).jarvisOrb;
+    if (orbApi?.resetPosition) {
+      const updated = await orbApi.resetPosition();
+      if (updated) setOrbSettings(updated);
+      return;
+    }
+    const res = await fetch('/api/orb/settings/reset-position', { method: 'POST' });
+    if (res.ok) {
+      const data = await safeReadJson<{ settings?: OrbSettings }>(res);
+      if (data.settings) setOrbSettings(data.settings);
+    }
+  }, []);
+
+  const handleAckOrbError = useCallback(async () => {
+    setErrorBanner(null);
+    const errId = orbStateRef.current.errorId;
+    const orbApi = (window as unknown as {
+      jarvisOrb?: { ackError?: (id?: string) => Promise<unknown> };
+    }).jarvisOrb;
+    if (orbApi?.ackError) {
+      await orbApi.ackError(errId);
+      return;
+    }
+    await fetch('/api/orb/error/ack', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ errorId: errId }),
+    }).catch(() => undefined);
+  }, []);
+
+  const orbCommandHandlerRef = useRef<(cmd: OrbMenuCommand) => void>(() => undefined);
+
+  useEffect(() => {
+    void fetch('/api/orb/state')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { state?: OrbStateSnapshot; settings?: OrbSettings } | null) => {
+        if (data?.state) {
+          lastOrbErrorSeqRef.current = data.state.errorSequence || 0;
+          setOrbState(data.state);
+        }
+        if (data?.settings) setOrbSettings(data.settings);
+      })
+      .catch(() => undefined);
+
+    const orbEs = new EventSource('/api/orb/stream');
+    orbEs.onmessage = (evt) => {
+      try {
+        const packet = JSON.parse(evt.data) as {
+          type?: string;
+          state?: OrbStateSnapshot;
+          settings?: OrbSettings;
+          command?: OrbMenuCommand;
+        };
+        if (packet.state) setOrbState(packet.state);
+        if (packet.settings) setOrbSettings(packet.settings);
+        if (packet.type === 'command' && packet.command) {
+          orbCommandHandlerRef.current(packet.command);
+        }
+      } catch {
+        // ignore malformed SSE chunk
+      }
+    };
+
+    const orbApi = (window as unknown as {
+      jarvisOrb?: {
+        onSettings?: (cb: (s: OrbSettings) => void) => () => void;
+        onCommand?: (cb: (pkt: { command?: OrbMenuCommand }) => void) => () => void;
+      };
+    }).jarvisOrb;
+
+    const unsubOrbSettings = orbApi?.onSettings?.((nextSettings) => {
+      setOrbSettings(nextSettings);
+    });
+    const unsubOrbCommand = orbApi?.onCommand?.((pkt) => {
+      if (pkt?.command) {
+        orbCommandHandlerRef.current(pkt.command);
+      }
+    });
+
+    return () => {
+      orbEs.close();
+      unsubOrbSettings?.();
+      unsubOrbCommand?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (orbState.errorSequence > lastOrbErrorSeqRef.current) {
+      lastOrbErrorSeqRef.current = orbState.errorSequence;
+      if (!isElectron && orbSettings.warningSoundEnabled) {
+        playErrorWarningBeep(orbSettings.warningVolume);
+      }
+    }
+  }, [isElectron, orbSettings.warningSoundEnabled, orbSettings.warningVolume, orbState.errorSequence]);
 
   useEffect(() => {
     playerRef.current = new PcmAudioPlayer();
     let raf = 0;
     const meterLoop = () => {
       const player = playerRef.current;
+      const now = performance.now();
       if (player) {
         const outLvl = player.getOutputLevel();
         if (outLvl > 0.01) {
           audioLevelRef.current = outLvl;
         } else {
           audioLevelRef.current = Math.max(0, audioLevelRef.current * 0.85);
+        }
+
+        if (liveSpeechOpIdRef.current) {
+          if (player.hasActiveAudio()) {
+            liveSpeechSilentSinceRef.current = 0;
+          } else {
+            if (liveSpeechSilentSinceRef.current === 0) {
+              liveSpeechSilentSinceRef.current = now;
+            } else if (now - liveSpeechSilentSinceRef.current > 240) {
+              const finishedId = liveSpeechOpIdRef.current;
+              liveSpeechOpIdRef.current = null;
+              liveSpeechSilentSinceRef.current = 0;
+              emitOrbEvent({ type: 'voice:speech-finished', operationId: finishedId });
+              setPresenceState((curr) => (curr === 'speaking' ? 'listening' : curr));
+            }
+          }
+        }
+
+        const isSpeechOrMicActive =
+          Boolean(wsRef.current && wsRef.current.readyState === WebSocket.OPEN) ||
+          Boolean(liveSpeechOpIdRef.current) ||
+          Boolean(ttsSpeechOpIdRef.current) ||
+          player.hasActiveAudio();
+
+        if (isSpeechOrMicActive && now - lastAudioEmitAtRef.current >= 48) {
+          lastAudioEmitAtRef.current = now;
+          emitOrbEvent({
+            type: 'voice:audio-level',
+            level: Number(Math.min(1, Math.max(outLvl, audioLevelRef.current)).toFixed(3)),
+            source: player.hasActiveAudio() ? 'tts' : 'mic',
+          });
         }
       }
       raf = requestAnimationFrame(meterLoop);
@@ -165,14 +532,14 @@ export default function App() {
       cancelAnimationFrame(raf);
       playerRef.current?.dispose();
     };
-  }, []);
+  }, [emitOrbEvent]);
 
   const collectDiagnostics = useCallback(async (): Promise<DiagnosticSnapshot> => {
     let geminiReady = false;
     try {
       const res = await fetch('/api/health');
-      const data = await res.json();
-      geminiReady = Boolean(data.geminiConfigured);
+      const data = await safeReadJson<{ anyAiConfigured?: boolean; geminiConfigured?: boolean }>(res);
+      geminiReady = Boolean(data.anyAiConfigured ?? data.geminiConfigured);
     } catch {
       geminiReady = false;
     }
@@ -225,6 +592,29 @@ export default function App() {
     return snap;
   }, [firestoreConnected]);
 
+  const refreshPipelineRuns = useCallback(async () => {
+    try {
+      const res = await fetch('/api/skills/pipeline');
+      if (!res.ok) return;
+      const data = await safeReadJson<{ runs?: PipelineRun[] }>(res);
+      if (Array.isArray(data.runs)) {
+        setPipelineRuns(data.runs);
+      }
+    } catch {
+      // ignore transient network error
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshPipelineRuns();
+  }, [refreshPipelineRuns]);
+
+  useEffect(() => {
+    if (activeTab === 'skills') {
+      void refreshPipelineRuns();
+    }
+  }, [activeTab, refreshPipelineRuns]);
+
   useEffect(() => {
     void testFirestoreConnection().then((ok) => {
       setFirestoreConnected(ok);
@@ -245,12 +635,13 @@ export default function App() {
 
       try {
         await ensureUserAnchor(nextUser);
-        const [remoteSoul, remoteMems, remoteSkills, remoteTasks, remoteMsgs] = await Promise.all([
+        const [remoteSoul, remoteMems, remoteSkills, remoteTasks, remoteMsgs, remoteDesktopTasks] = await Promise.all([
           loadSoulConfig(nextUser.uid),
           loadMemories(nextUser.uid),
           loadSkills(nextUser.uid),
           loadTasks(nextUser.uid),
           loadMessages(nextUser.uid),
+          loadDesktopTasks(nextUser.uid),
         ]);
 
         if (remoteSoul) {
@@ -270,8 +661,9 @@ export default function App() {
         setMemories(remoteMems);
         setTasks(remoteTasks);
         setMessages(remoteMsgs);
+        setDesktopTasksHistory(remoteDesktopTasks);
       } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : 'Failed to synchronize workspace.');
+        setErrorBanner(formatUiError(err, 'Failed to synchronize workspace.'));
       }
     });
     return () => unsub();
@@ -376,18 +768,19 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ goal, soulContext: buildSoulPayload() }),
         });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || 'Failed to start skill engineering pipeline.');
+        const data = await safeReadJson<{ run?: PipelineRun }>(res);
+        if (!res.ok || !data.run) {
+          throw new Error(data.error || `Failed to start skill engineering pipeline (HTTP ${res.status}).`);
         }
-        const run = data.run as PipelineRun;
+        const run = data.run;
         setActivePipelineRun(run);
+        void refreshPipelineRuns();
         return run;
       } finally {
         setPresenceState('idle');
       }
     },
-    [buildSoulPayload],
+    [buildSoulPayload, refreshPipelineRuns],
   );
 
   const inventPipelineHandler = useCallback(async (): Promise<PipelineRun> => {
@@ -398,17 +791,18 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ soulContext: buildSoulPayload() }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Autonomous skill invention failed.');
+      const data = await safeReadJson<{ run?: PipelineRun }>(res);
+      if (!res.ok || !data.run) {
+        throw new Error(data.error || `Autonomous skill invention failed (HTTP ${res.status}).`);
       }
-      const run = data.run as PipelineRun;
+      const run = data.run;
       setActivePipelineRun(run);
+      void refreshPipelineRuns();
       return run;
     } finally {
       setPresenceState('idle');
     }
-  }, [buildSoulPayload]);
+  }, [buildSoulPayload, refreshPipelineRuns]);
 
   const savedPipelineIdsRef = useRef<Set<string>>(new Set());
 
@@ -446,12 +840,18 @@ export default function App() {
             `/api/skills/pipeline/${encodeURIComponent(activePipelineRun.id)}`,
           );
           if (!res.ok) return;
-          const data = (await res.json()) as { run?: PipelineRun };
+          const data = await safeReadJson<{ run?: PipelineRun }>(res);
           if (!data.run) return;
           setActivePipelineRun(data.run);
+          setPipelineRuns((prev) =>
+            prev.some((r) => r.id === data.run?.id)
+              ? prev.map((r) => (r.id === data.run?.id ? data.run! : r))
+              : [data.run!, ...prev],
+          );
           if (data.run.status !== 'running') {
             setPresenceState('idle');
             await persistCompletedPipelineSkill(data.run);
+            void refreshPipelineRuns();
           }
         } catch {
           // ignore transient poll error
@@ -459,7 +859,12 @@ export default function App() {
       })();
     }, 1200);
     return () => window.clearInterval(id);
-  }, [activePipelineRun?.id, activePipelineRun?.status, persistCompletedPipelineSkill]);
+  }, [
+    activePipelineRun?.id,
+    activePipelineRun?.status,
+    persistCompletedPipelineSkill,
+    refreshPipelineRuns,
+  ]);
 
   const approvePipelineHandler = useCallback(
     async (
@@ -476,20 +881,21 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(decision),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const data = await safeReadJson<{ run?: PipelineRun }>(res);
+      if (!res.ok || !data.run) {
         setPresenceState('idle');
-        throw new Error(data.error || 'Pipeline execution failed.');
+        throw new Error(data.error || `Pipeline execution failed (HTTP ${res.status}).`);
       }
-      const run = data.run as PipelineRun;
+      const run = data.run;
       setActivePipelineRun(run);
+      void refreshPipelineRuns();
       if (run.status !== 'running') {
         setPresenceState('idle');
         await persistCompletedPipelineSkill(run);
       }
       return run;
     },
-    [persistCompletedPipelineSkill],
+    [persistCompletedPipelineSkill, refreshPipelineRuns],
   );
 
   const revisePipelineHandler = useCallback(
@@ -508,18 +914,19 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(feedback),
         });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || 'Plan revision failed.');
+        const data = await safeReadJson<{ run?: PipelineRun }>(res);
+        if (!res.ok || !data.run) {
+          throw new Error(data.error || `Plan revision failed (HTTP ${res.status}).`);
         }
-        const run = data.run as PipelineRun;
+        const run = data.run;
         setActivePipelineRun(run);
+        void refreshPipelineRuns();
         return run;
       } finally {
         setPresenceState('idle');
       }
     },
-    [],
+    [refreshPipelineRuns],
   );
 
   const rejectPipelineHandler = useCallback(
@@ -529,15 +936,16 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Plan rejection failed.');
+      const data = await safeReadJson<{ run?: PipelineRun }>(res);
+      if (!res.ok || !data.run) {
+        throw new Error(data.error || `Plan rejection failed (HTTP ${res.status}).`);
       }
-      const run = data.run as PipelineRun;
+      const run = data.run;
       setActivePipelineRun(run);
+      void refreshPipelineRuns();
       return run;
     },
-    [],
+    [refreshPipelineRuns],
   );
 
   useEffect(() => {
@@ -557,7 +965,7 @@ export default function App() {
   const appendMessage = useCallback(async (msg: ChatMessage) => {
     setMessages((prev) => [...prev, msg]);
     if (userRef.current) {
-      await saveMessageDoc(userRef.current.uid, msg);
+      await saveMessageDoc(userRef.current.uid, msg).catch(() => undefined);
     }
   }, []);
 
@@ -565,6 +973,12 @@ export default function App() {
     async (text: string, voiceOverride?: VoiceName) => {
       const clean = text.trim();
       if (!clean) return;
+      if (ttsSpeechOpIdRef.current) {
+        emitOrbEvent({ type: 'voice:speech-finished', operationId: ttsSpeechOpIdRef.current });
+        ttsSpeechOpIdRef.current = null;
+      }
+      const ttsOpId = makeId('tts');
+      ttsSpeechOpIdRef.current = ttsOpId;
       try {
         setPresenceState('speaking');
         const res = await fetch('/api/tts', {
@@ -575,19 +989,39 @@ export default function App() {
             voiceName: voiceOverride || soulRef.current.voiceName,
           }),
         });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || 'Speech generation failed.');
+        const data = await safeReadJson<{ audioBase64?: string }>(res);
+        if (!res.ok || !data.audioBase64) {
+          throw new Error(data.error || `Speech generation failed (HTTP ${res.status}).`);
         }
+        emitOrbEvent({
+          type: 'voice:speech-started',
+          operationId: ttsOpId,
+          label: 'Speaking (TTS)',
+        });
         await playerRef.current?.playWavBase64(data.audioBase64, () => {
+          if (ttsSpeechOpIdRef.current === ttsOpId) {
+            ttsSpeechOpIdRef.current = null;
+          }
+          emitOrbEvent({ type: 'voice:speech-finished', operationId: ttsOpId });
           setPresenceState((curr) => (curr === 'speaking' ? 'idle' : curr));
         });
       } catch (err) {
+        if (ttsSpeechOpIdRef.current === ttsOpId) {
+          ttsSpeechOpIdRef.current = null;
+        }
+        emitOrbEvent({ type: 'voice:speech-finished', operationId: ttsOpId });
+        const errMsg = formatUiError(err, 'Unable to play speech.');
+        emitOrbEvent({
+          type: 'system:error',
+          message: errMsg,
+          code: 'TTS_ERROR',
+          source: 'tts',
+        });
         setPresenceState('idle');
-        setErrorBanner(err instanceof Error ? err.message : 'Unable to play speech.');
+        setErrorBanner(errMsg);
       }
     },
-    [],
+    [emitOrbEvent],
   );
 
   const executeToolActions = useCallback(
@@ -632,6 +1066,10 @@ export default function App() {
           const proposedRun = act.args.run as PipelineRun | undefined;
           if (proposedRun) {
             setActivePipelineRun(proposedRun);
+            setPipelineRuns((prev) => [
+              proposedRun,
+              ...prev.filter((r) => r.id !== proposedRun.id),
+            ]);
             labels.push(
               `Stage 5 Approval Gate: "${proposedRun.plan?.skillName || 'New Skill'}" waiting for permission`,
             );
@@ -728,6 +1166,13 @@ export default function App() {
             ]);
             labels.push(`Robot action: ${cmdRaw.replace(/_/g, ' ')}`);
           }
+        } else if (act.type === 'desktop_observed') {
+          const activeWin = String(act.args.activeWindow || 'Screen');
+          const count = Number(act.args.elementsCount || 0);
+          labels.push(`Observed ${activeWin} (${count} UI elements)`);
+        } else if (act.type === 'desktop_control_started') {
+          const goal = String(act.args.goal || 'Desktop workflow');
+          labels.push(`Started Desktop Agent: "${goal.slice(0, 48)}"`);
         }
       }
       return labels;
@@ -788,15 +1233,16 @@ export default function App() {
         }),
       });
 
-      const data = (await res.json()) as {
+      const data = await safeReadJson<{
         text?: string;
         toolActions?: Array<{ type: string; args: Record<string, unknown> }>;
+        steps?: ExecutionStep[];
         sources?: GroundingSource[];
-        error?: string;
-      };
+        providerMeta?: ProviderMeta;
+      }>(res);
 
       if (!res.ok) {
-        throw new Error(data.error || 'Failed to get response from Jarvis-Soul.');
+        throw new Error(data.error || `Failed to get response from Jarvis-Soul (HTTP ${res.status}).`);
       }
 
       let toolSummary: string | undefined;
@@ -808,13 +1254,17 @@ export default function App() {
         }
       }
 
+      const pipelineRunId = data.steps?.find((s) => s.pipelineRunId)?.pipelineRunId;
       const replyText = data.text || 'Done.';
       const assistantMsg: ChatMessage = {
         id: makeId('msg'),
         role: 'assistant',
         content: replyText,
         toolSummary,
+        steps: data.steps,
+        pipelineRunId,
         sources: data.sources,
+        providerMeta: data.providerMeta,
         createdAt: new Date().toISOString(),
       };
       await appendMessage(assistantMsg);
@@ -826,7 +1276,14 @@ export default function App() {
       }
     } catch (err) {
       setPresenceState('idle');
-      setErrorBanner(err instanceof Error ? err.message : 'Request failed.');
+      const errMsg = formatUiError(err, 'Request failed.');
+      setErrorBanner(errMsg);
+      emitOrbEvent({
+        type: 'system:error',
+        message: errMsg,
+        code: 'CHAT_CLIENT_ERROR',
+        source: 'chat',
+      });
     }
   };
 
@@ -848,6 +1305,8 @@ export default function App() {
     base64: string;
     mimeType: string;
     preview: string;
+    width: number;
+    height: number;
   } | null => {
     const video = visionVideoRef.current;
     if (!video || video.readyState < 2 || video.videoWidth === 0) return null;
@@ -869,6 +1328,8 @@ export default function App() {
       base64: dataUrl.slice(commaIdx + 1),
       mimeType: 'image/jpeg',
       preview: dataUrl,
+      width: canvas.width,
+      height: canvas.height,
     };
   }, []);
 
@@ -898,13 +1359,26 @@ export default function App() {
         }
       }, 50);
 
-      // Stream max 1 FPS to Live API when connected
+      // Stream max 1 FPS to Live API and Desktop Perception frame buffer
       visionIntervalRef.current = window.setInterval(() => {
+        const frame = captureVisionFrame();
+        if (!frame) return;
         if (wsRef.current?.readyState === WebSocket.OPEN) {
-          const frame = captureVisionFrame();
-          if (frame) {
-            wsRef.current.send(JSON.stringify({ type: 'video', video: frame.base64 }));
-          }
+          wsRef.current.send(JSON.stringify({ type: 'video', video: frame.base64 }));
+        }
+        if (requested === 'screen') {
+          void fetch('/api/desktop/vision-frame', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              base64: frame.base64,
+              mimeType: frame.mimeType,
+              width: frame.width,
+              height: frame.height,
+              scaleFactor: window.devicePixelRatio || 1,
+              sourceLabel: 'Browser Screen Share',
+            }),
+          }).catch(() => undefined);
         }
       }, 1000);
     } catch (err) {
@@ -917,6 +1391,7 @@ export default function App() {
 
   // Live Voice Session Helpers
   const stopLiveSession = useCallback(() => {
+    liveSessionTokenRef.current += 1;
     if (processorRef.current) {
       processorRef.current.disconnect();
       processorRef.current.onaudioprocess = null;
@@ -933,6 +1408,11 @@ export default function App() {
       wsRef.current.close();
       wsRef.current = null;
     }
+    if (liveSpeechOpIdRef.current) {
+      emitOrbEvent({ type: 'voice:speech-finished', operationId: liveSpeechOpIdRef.current });
+      liveSpeechOpIdRef.current = null;
+      liveSpeechSilentSinceRef.current = 0;
+    }
     playerRef.current?.interrupt();
     setLiveConnected(false);
     setLiveConnecting(false);
@@ -941,7 +1421,7 @@ export default function App() {
     liveTranscriptUserRef.current = '';
     liveTranscriptAssistantRef.current = '';
     setPresenceState('idle');
-  }, []);
+  }, [emitOrbEvent]);
 
   const toggleLiveSession = async () => {
     setErrorBanner(null);
@@ -950,6 +1430,7 @@ export default function App() {
       return;
     }
 
+    const sessionToken = ++liveSessionTokenRef.current;
     setLiveConnecting(true);
     try {
       playerRef.current?.ensureContext();
@@ -960,6 +1441,10 @@ export default function App() {
           noiseSuppression: true,
         },
       });
+      if (liveSessionTokenRef.current !== sessionToken) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       micStreamRef.current = stream;
 
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -967,6 +1452,10 @@ export default function App() {
       wsRef.current = ws;
 
       ws.onopen = () => {
+        if (liveSessionTokenRef.current !== sessionToken) {
+          ws.close();
+          return;
+        }
         ws.send(
           JSON.stringify({
             type: 'init',
@@ -997,13 +1486,18 @@ export default function App() {
       };
 
       ws.onmessage = async (event) => {
-        const msg = JSON.parse(event.data) as {
+        let msg: {
           type: string;
           data?: string;
           text?: string;
           error?: string;
           action?: { type: string; args: Record<string, unknown> };
         };
+        try {
+          msg = JSON.parse(String(event.data || '{}')) as typeof msg;
+        } catch {
+          return;
+        }
 
         if (msg.type === 'ready') {
           setLiveConnecting(false);
@@ -1035,6 +1529,16 @@ export default function App() {
           };
         } else if (msg.type === 'audio' && msg.data) {
           setPresenceState('speaking');
+          if (!liveSpeechOpIdRef.current) {
+            const liveTtsId = makeId('live_tts');
+            liveSpeechOpIdRef.current = liveTtsId;
+            liveSpeechSilentSinceRef.current = 0;
+            emitOrbEvent({
+              type: 'voice:speech-started',
+              operationId: liveTtsId,
+              label: 'Speaking (Live Voice)',
+            });
+          }
           playerRef.current?.enqueuePcmChunk(msg.data);
         } else if (msg.type === 'inputTranscript' && msg.text) {
           liveTranscriptUserRef.current += msg.text;
@@ -1044,12 +1548,19 @@ export default function App() {
           setLiveTranscriptAssistant(liveTranscriptAssistantRef.current);
         } else if (msg.type === 'interrupted') {
           playerRef.current?.interrupt();
+          if (liveSpeechOpIdRef.current) {
+            emitOrbEvent({ type: 'voice:speech-finished', operationId: liveSpeechOpIdRef.current });
+            liveSpeechOpIdRef.current = null;
+            liveSpeechSilentSinceRef.current = 0;
+          }
           setPresenceState('listening');
         } else if (msg.type === 'turnComplete') {
           const uText = liveTranscriptUserRef.current.trim();
           const aText = liveTranscriptAssistantRef.current.trim();
+          const turnSteps = [...liveTurnStepsRef.current];
           liveTranscriptUserRef.current = '';
           liveTranscriptAssistantRef.current = '';
+          liveTurnStepsRef.current = [];
           setLiveTranscriptUser('');
           setLiveTranscriptAssistant('');
           if (uText) {
@@ -1065,15 +1576,36 @@ export default function App() {
               id: makeId('msg'),
               role: 'assistant',
               content: aText,
+              steps: turnSteps.length > 0 ? turnSteps : undefined,
+              pipelineRunId: turnSteps.find((s) => s.pipelineRunId)?.pipelineRunId,
               createdAt: new Date().toISOString(),
             });
           }
           setPresenceState('listening');
         } else if (msg.type === 'toolAction' && msg.action) {
           setPresenceState('executing');
-          await executeToolActions([msg.action]);
+          const labels = await executeToolActions([msg.action]);
+          const proposedRun =
+            msg.action.type === 'skill_pipeline_proposal'
+              ? (msg.action.args.run as PipelineRun | undefined)
+              : undefined;
+          liveTurnStepsRef.current.push({
+            step: liveTurnStepsRef.current.length + 1,
+            kind: msg.action.type,
+            title: labels[0] || msg.action.type,
+            status: proposedRun ? 'awaiting_approval' : 'completed',
+            input: proposedRun ? { goal: proposedRun.goal } : msg.action.args,
+            pipelineRunId: proposedRun?.id,
+          });
         } else if (msg.type === 'error') {
-          setErrorBanner(msg.error || 'Live voice session encountered an error.');
+          const errMsg = msg.error || 'Live voice session encountered an error.';
+          setErrorBanner(errMsg);
+          emitOrbEvent({
+            type: 'system:error',
+            message: errMsg,
+            code: 'LIVE_WS_ERROR',
+            source: 'live_voice',
+          });
           stopLiveSession();
         } else if (msg.type === 'closed') {
           stopLiveSession();
@@ -1081,12 +1613,65 @@ export default function App() {
       };
 
       ws.onerror = () => {
-        setErrorBanner('Live voice WebSocket connection failed.');
+        const errMsg = 'Live voice WebSocket connection failed.';
+        setErrorBanner(errMsg);
+        emitOrbEvent({
+          type: 'system:error',
+          message: errMsg,
+          code: 'LIVE_WS_CONNECT_FAILED',
+          source: 'live_voice',
+        });
         stopLiveSession();
       };
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Unable to start Live Voice.');
+      const errMsg = formatUiError(err, 'Unable to start Live Voice.');
+      setErrorBanner(errMsg);
+      emitOrbEvent({
+        type: 'system:error',
+        message: errMsg,
+        code: 'MIC_ACCESS_ERROR',
+        source: 'microphone',
+      });
       stopLiveSession();
+    }
+  };
+
+  orbCommandHandlerRef.current = (cmd: OrbMenuCommand) => {
+    if (cmd === 'open-chat') {
+      setActiveTab('companion');
+    } else if (cmd === 'activate-voice') {
+      void toggleLiveSession();
+    } else if (cmd === 'stop-operation') {
+      if (liveConnected || liveConnecting) {
+        stopLiveSession();
+      }
+      if (ttsSpeechOpIdRef.current) {
+        emitOrbEvent({ type: 'voice:speech-finished', operationId: ttsSpeechOpIdRef.current });
+        ttsSpeechOpIdRef.current = null;
+      }
+      playerRef.current?.interrupt();
+      void fetch('/api/desktop/emergency-stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'Stopped from Floating Neural Orb' }),
+      }).catch(() => undefined);
+    } else if (cmd === 'view-task') {
+      if (orbStateRef.current.state === 'skill_forging') {
+        setActiveTab('skills');
+      } else {
+        setActiveTab('desktop');
+      }
+    } else if (cmd === 'open-settings') {
+      setActiveTab('soul');
+      window.setTimeout(() => {
+        document.getElementById('orb-settings-section')?.scrollIntoView({ behavior: 'smooth' });
+      }, 80);
+    } else if (cmd === 'toggle-mute') {
+      void handleUpdateOrbSettings({
+        warningSoundEnabled: !orbSettingsRef.current.warningSoundEnabled,
+      });
+    } else if (cmd === 'ack-error') {
+      void handleAckOrbError();
     }
   };
 
@@ -1149,7 +1734,7 @@ export default function App() {
         await signInWithGoogle();
       }
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Authentication action failed.');
+      setErrorBanner(formatUiError(err, 'Authentication action failed.'));
     }
   };
 
@@ -1165,11 +1750,12 @@ export default function App() {
           {soul.name || 'Jarvis-Soul'}
         </button>
 
-        {/* Zone 2: 4 Clean Single-Line Nav Links */}
+        {/* Zone 2: 5 Clean Single-Line Nav Links */}
         <nav className="flex items-center gap-6 overflow-x-auto">
           {(
             [
               { id: 'companion', label: 'Companion' },
+              { id: 'desktop', label: 'Desktop Agent' },
               { id: 'soul', label: 'Soul & Memory' },
               { id: 'skills', label: 'Skill Forge' },
               { id: 'diagnostics', label: 'Diagnostics' },
@@ -1205,14 +1791,14 @@ export default function App() {
       </header>
 
       {/* Error Notice */}
-      {errorBanner && (
+      {(errorBanner || orbState.state === 'error') && (
         <div className="mx-6 mt-4 px-4 py-2.5 bg-rose-500/15 border border-rose-500/35 rounded-lg flex items-center justify-between gap-4 text-xs text-rose-200">
-          <span>{errorBanner}</span>
+          <span>{errorBanner || orbState.errorMessage || 'System error alert active on Floating Neural Orb.'}</span>
           <button
-            onClick={() => setErrorBanner(null)}
+            onClick={() => void handleAckOrbError()}
             className="text-rose-300 hover:text-white font-medium whitespace-nowrap cursor-pointer"
           >
-            Dismiss
+            {orbState.state === 'error' ? 'Acknowledge Error' : 'Dismiss'}
           </button>
         </div>
       )}
@@ -1241,7 +1827,32 @@ export default function App() {
       {/* Main Content */}
       <main className="flex-1 w-full max-w-[1440px] mx-auto p-6">
         {activeTab === 'companion' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 h-[calc(100vh-7.5rem)] min-h-[560px]">
+          <div className="flex flex-col h-[calc(100vh-7.5rem)] min-h-[600px]">
+            <DesktopAgentBar
+              status={desktopStatus}
+              onOpenDesktopTab={() => setActiveTab('desktop')}
+              onEmergencyStop={() => {
+                void fetch('/api/desktop/emergency-stop', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ reason: 'Emergency Stop pressed in Companion bar' }),
+                }).catch(() => undefined);
+              }}
+              onResetEmergencyStop={() => {
+                void fetch('/api/desktop/emergency-reset', { method: 'POST' }).catch(() => undefined);
+              }}
+              onPauseTask={(taskId) => {
+                void fetch(`/api/desktop/agent/${encodeURIComponent(taskId)}/pause`, {
+                  method: 'POST',
+                }).catch(() => undefined);
+              }}
+              onResumeTask={(taskId) => {
+                void fetch(`/api/desktop/agent/${encodeURIComponent(taskId)}/resume`, {
+                  method: 'POST',
+                }).catch(() => undefined);
+              }}
+            />
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 flex-1 min-h-0">
             {/* Left/Center Stage: 3D Jarvis-Soul Embodied Presence */}
             <div className="lg:col-span-7 relative h-full min-h-[420px]">
               <SoulCoreViewport
@@ -1333,16 +1944,120 @@ export default function App() {
                 onSendMessage={handleSendMessage}
                 onSpeakText={(t) => speakText(t)}
                 onClearHistory={() => void handleClearHistory()}
+                onInspectPipelineRun={(runId) => {
+                  if (runId) {
+                    const match = pipelineRuns.find((r) => r.id === runId);
+                    if (match) setActivePipelineRun(match);
+                  }
+                  setActiveTab('skills');
+                }}
                 soulName={soul.name || 'Jarvis-Soul'}
               />
             </div>
+            </div>
           </div>
+        )}
+
+        {activeTab === 'desktop' && (
+          <DesktopAgentPanel
+            status={desktopStatus}
+            persistedTasks={desktopTasksHistory}
+            browserScreenShareActive={visionMode === 'screen'}
+            onToggleBrowserScreenShare={() => void toggleVision('screen')}
+            onObserve={async (opts) => {
+              const res = await fetch('/api/desktop/observe', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(opts),
+              });
+              const data = await safeReadJson(res);
+              if (!res.ok) throw new Error(data.error || `Observation failed (HTTP ${res.status}).`);
+            }}
+            onStartTask={async (goal) => {
+              const res = await fetch('/api/desktop/agent/start', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ goal }),
+              });
+              const data = await safeReadJson(res);
+              if (!res.ok) throw new Error(data.error || `Unable to start desktop task (HTTP ${res.status}).`);
+            }}
+            onApproveTask={async (taskId, approved, approveAllSafeForTask) => {
+              const res = await fetch(`/api/desktop/agent/${encodeURIComponent(taskId)}/approve`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ approved, approveAllSafeForTask }),
+              });
+              const data = await safeReadJson(res);
+              if (!res.ok) throw new Error(data.error || `Approval action failed (HTTP ${res.status}).`);
+            }}
+            onPauseTask={async (taskId) => {
+              const res = await fetch(`/api/desktop/agent/${encodeURIComponent(taskId)}/pause`, {
+                method: 'POST',
+              });
+              const data = await safeReadJson(res);
+              if (!res.ok) throw new Error(data.error || `Pause failed (HTTP ${res.status}).`);
+            }}
+            onResumeTask={async (taskId) => {
+              const res = await fetch(`/api/desktop/agent/${encodeURIComponent(taskId)}/resume`, {
+                method: 'POST',
+              });
+              const data = await safeReadJson(res);
+              if (!res.ok) throw new Error(data.error || `Resume failed (HTTP ${res.status}).`);
+            }}
+            onEmergencyStop={async () => {
+              const res = await fetch('/api/desktop/emergency-stop', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ reason: 'Emergency Stop clicked in Desktop Agent panel' }),
+              });
+              if (!res.ok) {
+                const data = await safeReadJson(res);
+                throw new Error(data.error || `Emergency stop failed (HTTP ${res.status}).`);
+              }
+            }}
+            onResetEmergencyStop={async () => {
+              const res = await fetch('/api/desktop/emergency-reset', { method: 'POST' });
+              if (!res.ok) {
+                const data = await safeReadJson(res);
+                throw new Error(data.error || `Reset emergency stop failed (HTTP ${res.status}).`);
+              }
+            }}
+            onDirectAction={async (kind, payload) => {
+              const res = await fetch('/api/desktop/action', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ kind, payload }),
+              });
+              const data = await safeReadJson(res);
+              if (!res.ok) throw new Error(data.error || `Desktop action failed (HTTP ${res.status}).`);
+            }}
+            onGuiLaunch={async (appName, forceFreshLaunch) => {
+              const res = await fetch('/api/desktop/gui-launch', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ appName, forceFreshLaunch }),
+              });
+              const data = await safeReadJson<{ telemetry?: LaunchTelemetryRecord }>(res);
+              if (!res.ok || !data.telemetry) {
+                throw new Error(data.error || `GUI launch request failed (HTTP ${res.status}).`);
+              }
+              return data.telemetry;
+            }}
+            onDeletePersistedTask={async (taskId) => {
+              setDesktopTasksHistory((prev) => prev.filter((t) => t.id !== taskId));
+              if (user) await deleteDesktopTaskDoc(user.uid, taskId);
+            }}
+          />
         )}
 
         {activeTab === 'soul' && (
           <SoulMemoryPanel
             soul={soul}
             memories={memories}
+            orbState={orbState}
+            orbSettings={orbSettings}
+            isElectron={isElectron}
             onSaveSoul={handleSaveSoul}
             onAddMemory={(fact, cat) => addMemoryHandler(fact, cat, 'user')}
             onDeleteMemory={async (id) => {
@@ -1352,6 +2067,9 @@ export default function App() {
             onPreviewVoice={(v) =>
               speakText(`Jarvis-Soul audio calibration online. Voice profile ${v} ready.`, v)
             }
+            onUpdateOrbSettings={handleUpdateOrbSettings}
+            onResetOrbPosition={handleResetOrbPosition}
+            onAckOrbError={handleAckOrbError}
           />
         )}
 
@@ -1360,6 +2078,9 @@ export default function App() {
             skills={skills}
             tasks={tasks}
             activePipelineRun={activePipelineRun}
+            pipelineRuns={pipelineRuns}
+            onSelectPipelineRun={(run) => setActivePipelineRun(run)}
+            onRefreshPipelineRuns={refreshPipelineRuns}
             onStartPipeline={startPipelineHandler}
             onInventPipeline={inventPipelineHandler}
             onApprovePipeline={approvePipelineHandler}
@@ -1403,9 +2124,66 @@ export default function App() {
           <DiagnosticsPanel
             snapshot={diagnosticSnapshot}
             onRefreshSnapshot={collectDiagnostics}
+            orbState={orbState}
+            orbSettings={orbSettings}
           />
         )}
       </main>
+
+      {/* Optional Browser Preview Floating Orb Overlay when enabled outside Electron */}
+      {!isElectron && orbSettings.enabled && orbSettings.webPreviewVisible && (
+        <div
+          className="fixed z-50"
+          style={
+            webOrbPos
+              ? { left: webOrbPos.x, top: webOrbPos.y }
+              : { right: 20, bottom: 20 }
+          }
+        >
+          {webOrbMenuOpen && (
+            <div className="mb-2 flex justify-end">
+              <OrbCompactMenuWindow
+                embedded
+                externalState={orbState}
+                externalSettings={orbSettings}
+                onCommand={(cmd) => orbCommandHandlerRef.current(cmd)}
+                onClose={() => setWebOrbMenuOpen(false)}
+              />
+            </div>
+          )}
+          <NeuralOrbCanvas
+            visualState={orbState.state}
+            audioLevel={orbState.audioLevel}
+            secondarySpeaking={orbState.secondarySpeaking}
+            sizePx={orbSettings.sizePx}
+            quality={orbSettings.quality}
+            intensity={orbSettings.intensity}
+            reducedMotion={orbSettings.reducedMotion}
+            label={orbState.activeOperationLabel}
+            onPrimaryClick={() => {
+              if (orbState.state === 'error') {
+                void handleAckOrbError();
+              } else {
+                void toggleLiveSession();
+              }
+            }}
+            onOpenMenu={() => setWebOrbMenuOpen((v) => !v)}
+            onDragDelta={(dx, dy) => {
+              setWebOrbPos((prev) => {
+                const winW = window.innerWidth;
+                const winH = window.innerHeight;
+                const total = orbSettings.sizePx + 36;
+                const start = prev || { x: winW - total - 20, y: winH - total - 20 };
+                return {
+                  x: Math.max(8, Math.min(winW - total - 8, start.x + dx)),
+                  y: Math.max(8, Math.min(winH - total - 8, start.y + dy)),
+                };
+              });
+            }}
+            onDragEnd={() => undefined}
+          />
+        </div>
+      )}
     </div>
   );
 }

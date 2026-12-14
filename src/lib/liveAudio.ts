@@ -15,7 +15,12 @@ export function float32ToPcm16Base64(float32: Float32Array): string {
 }
 
 export function pcm16Base64ToFloat32(base64: string): Float32Array {
-  const binary = atob(base64);
+  let binary = '';
+  try {
+    binary = atob(base64);
+  } catch {
+    return new Float32Array(0);
+  }
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
@@ -27,6 +32,20 @@ export function pcm16Base64ToFloat32(base64: string): Float32Array {
     out[i] = view.getInt16(i * 2, true) / 0x8000;
   }
   return out;
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  let binary = '';
+  try {
+    binary = atob(base64);
+  } catch {
+    return new Uint8Array(0);
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
 }
 
 export class PcmAudioPlayer {
@@ -101,22 +120,60 @@ export class PcmAudioPlayer {
 
   public async playWavBase64(base64: string, onEnd?: () => void): Promise<void> {
     this.interrupt();
-    const audio = new Audio(`data:audio/wav;base64,${base64}`);
-    this.currentAudioEl = audio;
-    audio.onended = () => {
-      this.currentAudioEl = null;
+    if (!base64 || !base64.trim()) {
       onEnd?.();
-    };
-    audio.onerror = () => {
-      this.currentAudioEl = null;
-      onEnd?.();
-    };
-    await audio.play();
+      return;
+    }
+    try {
+      const ctx = this.ensureContext();
+      const bytes = base64ToUint8Array(base64);
+      if (bytes.length === 0) {
+        onEnd?.();
+        return;
+      }
+      const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+      const decoded = await ctx.decodeAudioData(copy);
+      const source = ctx.createBufferSource();
+      source.buffer = decoded;
+      if (this.analyser) {
+        source.connect(this.analyser);
+      } else {
+        source.connect(ctx.destination);
+      }
+      this.activeSources.add(source);
+      source.onended = () => {
+        this.activeSources.delete(source);
+        onEnd?.();
+      };
+      this.nextStartTime = ctx.currentTime;
+      source.start(0);
+      return;
+    } catch {
+      // Fallback to HTMLAudioElement if WebAudio decoding is unsupported for a codec
+      const audio = new Audio(`data:audio/wav;base64,${base64}`);
+      this.currentAudioEl = audio;
+      audio.onended = () => {
+        this.currentAudioEl = null;
+        onEnd?.();
+      };
+      audio.onerror = () => {
+        this.currentAudioEl = null;
+        onEnd?.();
+      };
+      await audio.play();
+    }
+  }
+
+  public hasActiveAudio(): boolean {
+    return (
+      this.activeSources.size > 0 ||
+      Boolean(this.currentAudioEl && !this.currentAudioEl.paused)
+    );
   }
 
   public getOutputLevel(): number {
     if (!this.analyser || !this.dataArray || this.activeSources.size === 0) {
-      return this.currentAudioEl && !this.currentAudioEl.paused ? 0.45 : 0;
+      return this.currentAudioEl && !this.currentAudioEl.paused ? 0.38 : 0;
     }
     this.analyser.getByteFrequencyData(this.dataArray);
     let sum = 0;

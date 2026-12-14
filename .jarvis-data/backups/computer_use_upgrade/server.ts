@@ -1,0 +1,2779 @@
+import 'dotenv/config';
+import express from 'express';
+import http from 'http';
+import path from 'path';
+import fs from 'fs';
+import vm from 'node:vm';
+import { fileURLToPath } from 'url';
+import { WebSocketServer, WebSocket } from 'ws';
+import {
+  Behavior,
+  Content,
+  FunctionDeclaration,
+  GoogleGenAI,
+  LiveServerMessage,
+  Modality,
+  Part,
+  Type,
+} from '@google/genai';
+import {
+  executeApprovedPipeline,
+  executeSkillCodeInSandbox,
+  getActiveSkillConfigByName,
+  getActiveSkillFiles,
+  getPipelineDirs,
+  getPipelineRun,
+  listPipelineRuns,
+  rejectSkillPlan,
+  resolveInside,
+  reviseSkillPlan,
+  SkillPermissionKey,
+  startSkillPipeline,
+} from './server/skillPipeline';
+import {
+  desktopEvents,
+  executeAppControl,
+  executeDirectKeyboardAction,
+  executeDirectMouseAction,
+  getDesktopCapabilities,
+  getDesktopRuntimeStatus,
+  getDesktopTask,
+  listDesktopTasks,
+  pauseDesktopTask,
+  resetGlobalEmergencyStop,
+  resolveDesktopApproval,
+  resumeDesktopTask,
+  startAutonomousDesktopTask,
+  triggerGlobalEmergencyStop,
+} from './server/desktop/desktopAgent';
+import {
+  electronBridgeClient,
+  isElectronBridgeConnected,
+  pushBrowserVisionFrame,
+  registerElectronBridge,
+} from './server/desktop/electronBridgeClient';
+import { observeDesktop } from './server/desktop/perceptionEngine';
+import { appCatalogue } from './server/desktop/appCatalogue';
+import {
+  executeGuiTool,
+  getGuiToolRegistry,
+  runAiGuiAppLaunch,
+  runGuiAcceptanceBenchmarkSuite,
+} from './server/desktop/guiToolRegistry';
+import {
+  getLatestLaunchTelemetry,
+  getRecentLaunchTelemetry,
+} from './server/desktop/launchMetrics';
+import {
+  ALL_PROVIDER_IDS,
+  generateUnifiedContent,
+  getProviderRouterSnapshot,
+  hasAnyAiProviderConfigured,
+  ProviderId,
+  resetProviderCooldowns,
+  setProviderOrder,
+} from './server/aiProviderRouter';
+import { orbStateController } from './server/orbStateController';
+import type {
+  AppControlParams,
+  KeyboardActionParams,
+  MouseActionParams,
+} from './shared/desktopTypes';
+import type { OrbLifecycleEvent, OrbMenuCommand, OrbSettings } from './shared/orbTypes';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Handled unhandledRejection in server:', reason);
+});
+
+const PORT = Number(process.env.PORT) || 3000;
+
+const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
+
+const ai = geminiKey
+  ? new GoogleGenAI({
+      apiKey: geminiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    })
+  : null;
+
+const ttsAi = geminiKey
+  ? new GoogleGenAI({
+      apiKey: geminiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    })
+  : null;
+
+const liveAi = geminiKey
+  ? new GoogleGenAI({
+      apiKey: geminiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    })
+  : null;
+
+const rememberFactDecl: FunctionDeclaration = {
+  name: 'remember_fact',
+  description:
+    'Save a persistent fact, user preference, project detail, or identity note to MEMORY.md so Jarvis-Soul remembers it across future sessions.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      fact: {
+        type: Type.STRING,
+        description: 'Concise factual statement to store in MEMORY.md.',
+      },
+      category: {
+        type: Type.STRING,
+        description: 'One of: preference, context, project, identity, other.',
+      },
+    },
+    required: ['fact', 'category'],
+  },
+};
+
+const createTaskDecl: FunctionDeclaration = {
+  name: 'create_task',
+  description:
+    'Add an actionable task or reminder to the user action queue.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      title: {
+        type: Type.STRING,
+        description: 'Clear, concise action item title.',
+      },
+      priority: {
+        type: Type.STRING,
+        description: 'One of: low, normal, high.',
+      },
+    },
+    required: ['title', 'priority'],
+  },
+};
+
+const forgeSkillDecl: FunctionDeclaration = {
+  name: 'forge_skill',
+  description:
+    'Create a new reusable custom skill in Skill Forge when the user asks Jarvis-Soul to learn a new recurring behavior, workflow, or capability.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      name: {
+        type: Type.STRING,
+        description: 'Short skill title (2-4 words).',
+      },
+      description: {
+        type: Type.STRING,
+        description: 'One-sentence summary of what the skill does.',
+      },
+      instruction: {
+        type: Type.STRING,
+        description: 'Operational prompt instruction executed when this skill is active.',
+      },
+    },
+    required: ['name', 'description', 'instruction'],
+  },
+};
+
+const triggerDiagnosticDecl: FunctionDeclaration = {
+  name: 'run_diagnostic',
+  description:
+    'Trigger a live system and sensory readiness diagnostic check on the user workspace.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      scope: {
+        type: Type.STRING,
+        description: 'Diagnostic scope, e.g. full, audio, vision, storage.',
+      },
+    },
+    required: ['scope'],
+  },
+};
+
+const autoForgeSkillDecl: FunctionDeclaration = {
+  name: 'auto_forge_skill',
+  description:
+    'Start the 12-stage Autonomous Skill Engineering Pipeline (Stages 1-4: understand, inspect, research, plan) and pause at Stage 5 Approval Gate so the user can review and approve the implementation plan, dependencies, and permissions before anything is created or installed.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      goal: {
+        type: Type.STRING,
+        description: 'Clear specification of the tool capability to plan and engineer.',
+      },
+    },
+    required: ['goal'],
+  },
+};
+
+const manageTimerDecl: FunctionDeclaration = {
+  name: 'manage_timer',
+  description:
+    'Start, pause, resume, or reset a live countdown timer widget in the user workspace.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      action: {
+        type: Type.STRING,
+        description: 'One of: start, pause, resume, reset, clear.',
+      },
+      seconds: {
+        type: Type.NUMBER,
+        description: 'Duration in seconds when action is start.',
+      },
+      label: {
+        type: Type.STRING,
+        description: 'Timer label such as Focus Sprint or Tea Steep.',
+      },
+    },
+    required: ['action'],
+  },
+};
+
+const controlRobotDecl: FunctionDeclaration = {
+  name: 'control_robot',
+  description:
+    'Physically move or animate your 3D humanoid robot body in the studio bay (walk, turn, run, stop, come closer, wave, sit, stand, kneel, point, look at user, or look around).',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      command: {
+        type: Type.STRING,
+        description:
+          'One of: walk_forward, walk_backward, strafe_left, strafe_right, turn_left, turn_right, run_forward, stop, come_closer, wave, sit, stand, kneel, point, look_at_user, look_around.',
+      },
+      durationSec: {
+        type: Type.NUMBER,
+        description: 'Optional duration in seconds for timed walking or gestures (default 1.5-2.5s).',
+      },
+    },
+    required: ['command'],
+  },
+};
+
+const desktopObserveDecl: FunctionDeclaration = {
+  name: 'desktop_observe',
+  description:
+    'Capture a fresh desktop or browser screenshot, inspect open Windows applications and UI elements (UIA + DOM + OCR + Gemini Vision), and return what is currently on screen.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      scope: {
+        type: Type.STRING,
+        description: 'One of: full, window.',
+      },
+      objective: {
+        type: Type.STRING,
+        description: 'Optional focus objective to prioritize detected UI controls.',
+      },
+    },
+  },
+};
+
+const desktopControlDecl: FunctionDeclaration = {
+  name: 'desktop_control',
+  description:
+    'Run an autonomous multi-step Windows desktop or browser workflow (open apps, click buttons, type text, switch windows, navigate pages, complete cross-app tasks) with safety approval gates and verification.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      goal: {
+        type: Type.STRING,
+        description: 'Clear end-to-end desktop task instruction.',
+      },
+    },
+    required: ['goal'],
+  },
+};
+
+const guiLaunchAppDecl: FunctionDeclaration = {
+  name: 'gui_launch_app',
+  description:
+    'Launch or activate a Windows application using the ultra-fast strict GUI-only Windows Start/Search pipeline (LWin -> 1 screenshot -> UIA readiness check -> type + Enter -> event-driven window verification). Never uses hidden Start-Process.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      appName: {
+        type: Type.STRING,
+        description: 'Requested application name or alias (e.g., Notepad, Calculator, Chrome, File Explorer).',
+      },
+      forceFreshLaunch: {
+        type: Type.BOOLEAN,
+        description: 'If true, opens via Windows Start/Search even if a matching window is already open.',
+      },
+    },
+    required: ['appName'],
+  },
+};
+
+const guiToolRegistryDecl: FunctionDeclaration = {
+  name: 'gui_tool_registry',
+  description:
+    'Inspect ready GUI tools & Smart App Catalogue or execute a specific low-level GUI tool (open_start_menu, capture_screen, inspect_search_state, inspect_focused_control, type_text, press_key, inspect_windows, wait_for_window_event, inspect_foreground_window, verify_application_window, cancel_gui_action, emergency_stop, lookup_app_catalogue).',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      toolName: {
+        type: Type.STRING,
+        description: 'Optional GUI tool name to execute. Omit to list all tool schemas and readiness status.',
+      },
+      argsJson: {
+        type: Type.STRING,
+        description: 'Optional JSON object string of arguments for toolName.',
+      },
+    },
+  },
+};
+
+const liveRememberFactDecl: FunctionDeclaration = {
+  ...rememberFactDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+
+const liveCreateTaskDecl: FunctionDeclaration = {
+  ...createTaskDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+
+const liveManageTimerDecl: FunctionDeclaration = {
+  ...manageTimerDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+
+const liveAutoForgeSkillDecl: FunctionDeclaration = {
+  ...autoForgeSkillDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+
+const liveControlRobotDecl: FunctionDeclaration = {
+  ...controlRobotDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+
+const liveDesktopObserveDecl: FunctionDeclaration = {
+  ...desktopObserveDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+
+const liveDesktopControlDecl: FunctionDeclaration = {
+  ...desktopControlDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+
+const liveGuiLaunchAppDecl: FunctionDeclaration = {
+  ...guiLaunchAppDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+
+interface SkillPayloadItem {
+  id?: string;
+  name: string;
+  description: string;
+  instruction: string;
+  kind?: 'directive' | 'executable';
+  code?: string;
+  parametersJson?: string;
+  enabled: boolean;
+}
+
+interface SoulContextPayload {
+  name?: string;
+  archetype?: string;
+  autonomyLevel?: string;
+  soulMarkdown?: string;
+  memories?: Array<{ fact: string; category: string }>;
+  skills?: SkillPayloadItem[];
+  tasks?: Array<{ title: string; status: string; priority: string }>;
+}
+
+interface SandboxResult {
+  ok: boolean;
+  result?: unknown;
+  error?: string;
+  durationMs: number;
+}
+
+async function executeSandboxedTool(
+  code: string,
+  args: Record<string, unknown>,
+  skillName?: string,
+): Promise<SandboxResult & { sandboxFilesAfter?: string[] }> {
+  const activeCfg = skillName ? getActiveSkillConfigByName(__dirname, skillName) : null;
+  const { workspaceRoot } = getPipelineDirs(__dirname);
+  const workspaceDir = activeCfg
+    ? resolveInside(workspaceRoot, activeCfg.slug)
+    : resolveInside(workspaceRoot, '_scratch');
+  return executeSkillCodeInSandbox(code, args, {
+    approvedDependencies: activeCfg?.approvedDependencies || [],
+    grantedPermissions: activeCfg?.grantedPermissions || ['pure_compute'],
+    workspaceDir,
+    timeoutMs: 1500,
+  });
+}
+
+interface ArchitectSkillDraft {
+  name: string;
+  description: string;
+  instruction: string;
+  parameters: Array<{
+    name: string;
+    type: 'STRING' | 'NUMBER' | 'BOOLEAN';
+    description: string;
+    required: boolean;
+  }>;
+  code: string;
+  tests: Array<{
+    label: string;
+    inputJson: string;
+    expectedContains: string;
+  }>;
+}
+
+interface ForgedSkillOutput {
+  name: string;
+  description: string;
+  instruction: string;
+  kind: 'executable';
+  code: string;
+  parametersJson: string;
+  testReport: string;
+  passedCount: number;
+  totalTests: number;
+}
+
+function buildParametersSchema(params: ArchitectSkillDraft['parameters']) {
+  const properties: Record<string, { type: string; description: string }> = {};
+  const required: string[] = [];
+  for (const p of params || []) {
+    const cleanName = p.name.replace(/[^a-zA-Z0-9_]/g, '_');
+    if (!cleanName) continue;
+    properties[cleanName] = {
+      type: p.type === 'NUMBER' ? Type.NUMBER : p.type === 'BOOLEAN' ? Type.BOOLEAN : Type.STRING,
+      description: p.description || cleanName,
+    };
+    if (p.required) required.push(cleanName);
+  }
+  if (Object.keys(properties).length === 0) {
+    properties.input = {
+      type: Type.STRING,
+      description: 'Primary input value for the tool.',
+    };
+  }
+  return {
+    type: Type.OBJECT,
+    properties,
+    required,
+  };
+}
+
+async function runSkillTests(draft: ArchitectSkillDraft): Promise<{
+  passed: number;
+  total: number;
+  failures: string[];
+}> {
+  const tests = (draft.tests || []).slice(0, 5);
+  if (tests.length === 0) {
+    const res = await executeSandboxedTool(draft.code, {});
+    return res.ok
+      ? { passed: 1, total: 1, failures: [] }
+      : { passed: 0, total: 1, failures: [res.error || 'Execution error'] };
+  }
+
+  let passed = 0;
+  const failures: string[] = [];
+  for (const t of tests) {
+    let parsedInput: Record<string, unknown> = {};
+    try {
+      parsedInput = JSON.parse(t.inputJson || '{}') as Record<string, unknown>;
+    } catch {
+      parsedInput = {};
+    }
+    const exec = await executeSandboxedTool(draft.code, parsedInput);
+    if (!exec.ok) {
+      failures.push(`${t.label}: ${exec.error}`);
+      continue;
+    }
+    const serialized = JSON.stringify(exec.result ?? '');
+    if (
+      t.expectedContains &&
+      !serialized.toLowerCase().includes(t.expectedContains.toLowerCase())
+    ) {
+      failures.push(
+        `${t.label}: expected output containing "${t.expectedContains}", got ${serialized.slice(0, 120)}`,
+      );
+      continue;
+    }
+    passed += 1;
+  }
+  return { passed, total: tests.length, failures };
+}
+
+async function forgeExecutableSkill(goal: string): Promise<ForgedSkillOutput> {
+  const opId = `forge_legacy_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  orbStateController.handleEvent({
+    type: 'skill:creation-started',
+    operationId: opId,
+    label: 'Forging Executable Skill',
+    detail: goal.slice(0, 120),
+  });
+
+  try {
+    const architectSchema = {
+      type: Type.OBJECT,
+      properties: {
+        name: { type: Type.STRING, description: 'Short tool name (2-4 words).' },
+        description: { type: Type.STRING, description: 'Concise 1-sentence tool summary.' },
+        instruction: { type: Type.STRING, description: 'When and how Jarvis-Soul should invoke this tool.' },
+        parameters: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              name: { type: Type.STRING },
+              type: { type: Type.STRING, enum: ['STRING', 'NUMBER', 'BOOLEAN'] },
+              description: { type: Type.STRING },
+              required: { type: Type.BOOLEAN },
+            },
+            required: ['name', 'type', 'description', 'required'],
+          },
+        },
+        code: {
+          type: Type.STRING,
+          description:
+            'Pure ES2022 JavaScript defining `function run(args) { ... return result; }`. No network, fs, require, or process calls.',
+        },
+        tests: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              label: { type: Type.STRING },
+              inputJson: { type: Type.STRING, description: 'Valid JSON object string for args.' },
+              expectedContains: { type: Type.STRING, description: 'Substring expected in JSON-serialized output.' },
+            },
+            required: ['label', 'inputJson', 'expectedContains'],
+          },
+        },
+      },
+      required: ['name', 'description', 'instruction', 'parameters', 'code', 'tests'],
+    };
+
+    const prompt = [
+      'You are the Tool-Maker Architect in a dual-model AI system (ADA Skill Forge).',
+      'Design, implement, and write 3 deterministic unit tests for a pure JavaScript tool solving this goal:',
+      `GOAL: ${goal}`,
+      '',
+      'Rules:',
+      '- Define `function run(args) { ... }` in `code`.',
+      '- Return a clean JSON-serializable object with meaningful fields.',
+      '- Use only pure JS built-ins (Math, Date, JSON, RegExp, Intl, Array, Object, String, Number). Never use require, import, fetch, process, or window.',
+      '- Write 3 realistic unit tests where `inputJson` is valid JSON matching `parameters` and `expectedContains` is an exact substring present in `JSON.stringify(run(args))`.',
+    ].join('\n');
+
+    orbStateController.handleEvent({
+      type: 'skill:generating',
+      operationId: opId,
+      label: 'Generating Skill Code',
+      detail: goal.slice(0, 120),
+    });
+
+    const response1 = await generateUnifiedContent(ai, {
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: architectSchema,
+      },
+    });
+
+    let draft = JSON.parse((response1.text || '{}').trim()) as ArchitectSkillDraft;
+    orbStateController.handleEvent({
+      type: 'skill:testing',
+      operationId: opId,
+      label: `Testing ${draft.name || 'Skill'}`,
+      detail: 'Running isolated sandbox tests',
+    });
+    let testRun = await runSkillTests(draft);
+
+    // Self-Repair Pass if any sandbox unit test failed
+    if (testRun.failures.length > 0) {
+      orbStateController.handleEvent({
+        type: 'skill:generating',
+        operationId: opId,
+        label: `Repairing ${draft.name || 'Skill'}`,
+        detail: `${testRun.failures.length} test(s) failed, regenerating`,
+      });
+      const repairPrompt = [
+        'Your previously forged JavaScript tool failed sandbox verification:',
+        `Failures:\n${testRun.failures.join('\n')}`,
+        `Previous draft:\n${JSON.stringify(draft)}`,
+        'Fix the `code` and/or `tests` so all 3 tests pass cleanly in strict pure-JS sandbox.',
+      ].join('\n\n');
+
+      const response2 = await generateUnifiedContent(ai, {
+        model: 'gemini-4-hydrogen',
+        contents: repairPrompt,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: architectSchema,
+        },
+      });
+      draft = JSON.parse((response2.text || '{}').trim()) as ArchitectSkillDraft;
+      orbStateController.handleEvent({
+        type: 'skill:testing',
+        operationId: opId,
+        label: `Re-testing ${draft.name || 'Skill'}`,
+        detail: 'Verifying repaired skill in sandbox',
+      });
+      testRun = await runSkillTests(draft);
+    }
+
+    const schemaObj = buildParametersSchema(draft.parameters);
+    const statusPrefix =
+      testRun.passed === testRun.total ? 'Verified' : 'Partial';
+    const testReport = `${statusPrefix} · ${testRun.passed}/${testRun.total} sandbox tests passed`;
+
+    orbStateController.handleEvent({
+      type: 'skill:completed',
+      operationId: opId,
+      detail: testReport,
+    });
+
+    return {
+      name: (draft.name || 'Forged Tool').slice(0, 80),
+      description: (draft.description || goal).slice(0, 300),
+      instruction: (draft.instruction || `Use ${draft.name} when relevant.`).slice(0, 2000),
+      kind: 'executable',
+      code: (draft.code || 'function run(args) { return { ok: true, args }; }').slice(0, 8000),
+      parametersJson: JSON.stringify(schemaObj).slice(0, 3000),
+      testReport: testReport.slice(0, 1000),
+      passedCount: testRun.passed,
+      totalTests: testRun.total,
+    };
+  } catch (err) {
+    orbStateController.handleEvent({
+      type: 'skill:failed',
+      operationId: opId,
+      error: err instanceof Error ? err.message : 'Skill forging failed.',
+    });
+    throw err;
+  }
+}
+
+function buildSystemInstruction(ctx?: SoulContextPayload): string {
+  const aiName = ctx?.name?.trim() || 'Jarvis-Soul';
+  const autonomy = ctx?.autonomyLevel || 'collaborative';
+  const soulDoc =
+    ctx?.soulMarkdown?.trim() ||
+    'Calm, anticipatory, direct, and composed with understated dry wit. Answer concisely and act with precision.';
+
+  const memoryLines =
+    ctx?.memories && ctx.memories.length > 0
+      ? ctx.memories.map((m) => `- [${m.category}] ${m.fact}`).join('\n')
+      : '- No long-term memories stored yet.';
+
+  const activeSkills = (ctx?.skills || []).filter((s) => s.enabled);
+  const skillLines =
+    activeSkills.length > 0
+      ? activeSkills
+          .map(
+            (s) =>
+              `- **${s.name}** (${s.kind === 'executable' ? 'Executable Tool' : 'Directive'}): ${s.description}\n  Directive: ${s.instruction}`,
+          )
+          .join('\n')
+      : '- Standard companion capabilities active.';
+
+  const openTasks = (ctx?.tasks || []).filter((t) => t.status === 'open');
+  const taskLines =
+    openTasks.length > 0
+      ? openTasks.map((t) => `- [${t.priority}] ${t.title}`).join('\n')
+      : '- No open tasks.';
+
+  return [
+    `You are ${aiName}, a living desktop AI companion inspired by Jarvis and autonomous self-improving agents.`,
+    `Autonomy posture: ${autonomy}.`,
+    '',
+    '=== SOUL.md (Core Identity & Behavioral Constitution) ===',
+    soulDoc,
+    '',
+    '=== MEMORY.md (Persistent Long-Term Memory) ===',
+    memoryLines,
+    '',
+    '=== Active Forged Skills ===',
+    skillLines,
+    '',
+    '=== Open Action Queue ===',
+    taskLines,
+    '',
+    'Operational directives:',
+    '- When the user shares an enduring preference, project fact, or identity detail, call `remember_fact` proactively.',
+    '- When the user asks to track or remind them of an action, call `create_task`.',
+    '- When the user asks you to build, engineer, or create a new skill or reusable tool you do not yet have, call `auto_forge_skill` to run Stages 1-4 (understand, inspect, research, and draft a complete implementation plan) and present the plan to the user for permission at the Stage 5 Approval Gate. NEVER claim a skill is installed before the user approves the plan.',
+    '- When the user asks for a countdown or focus timer, call `manage_timer`.',
+    '- You have a full-body physical 3D humanoid robot body in the studio bay. When the user asks you to move, walk, run, turn, come closer, wave, sit, stand, kneel, point, or look around, call `control_robot` with the matching command.',
+    '- You can inspect the user desktop (`desktop_observe`), launch Windows apps strictly via visible Windows Start/Search GUI tools (`gui_launch_app` & `gui_tool_registry`), and execute autonomous multi-step workflows (`desktop_control`) with safety approval gates. Never use hidden Start-Process shortcuts, and never claim an app opened unless verified.',
+    '- Keep responses sharp, grounded, natural, and free of filler pleasantries.',
+  ].join('\n');
+}
+
+interface ToolActionResult {
+  type:
+    | 'remember_fact'
+    | 'create_task'
+    | 'forge_skill'
+    | 'auto_forge_skill'
+    | 'skill_pipeline_proposal'
+    | 'manage_timer'
+    | 'run_diagnostic'
+    | 'control_robot'
+    | 'desktop_control_started'
+    | 'desktop_observed'
+    | 'gui_app_launched'
+    | 'executed_forged_skill';
+  args: Record<string, unknown>;
+}
+
+async function generateChatWithFallback(req: {
+  model?: string;
+  contents: unknown;
+  config?: {
+    systemInstruction?: string;
+    tools?: unknown[];
+    toolConfig?: unknown;
+  };
+}) {
+  return generateUnifiedContent(ai, {
+    model: req.model || 'gemini-4-hydrogen',
+    contents: req.contents,
+    config: req.config,
+  });
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '15mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    const routerSnap = getProviderRouterSnapshot();
+    res.json({
+      ok: true,
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      anyAiConfigured: routerSnap.anyConfigured,
+      activeProviderOrder: routerSnap.order,
+      providers: routerSnap.providers.map((p) => ({
+        id: p.id,
+        label: p.label,
+        configured: p.configured,
+        status: p.status,
+        model: p.model,
+      })),
+      model: 'gemini-4-hydrogen',
+      liveModel: 'gemini-4-live',
+      ttsModel: 'gemini-3.8-flash-lite-tts',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/providers', (_req, res) => {
+    return res.json(getProviderRouterSnapshot());
+  });
+
+  app.post('/api/providers/order', (req, res) => {
+    const rawOrder = (req.body as { order?: unknown } | undefined)?.order;
+    if (!Array.isArray(rawOrder) || rawOrder.length === 0) {
+      return res.status(400).json({ error: 'order must be a non-empty array of provider IDs.' });
+    }
+    const allowed = new Set<string>(ALL_PROVIDER_IDS);
+    const cleaned = rawOrder
+      .map((item) => (typeof item === 'string' ? item.trim().toLowerCase() : ''))
+      .filter((item): item is ProviderId => allowed.has(item));
+    if (cleaned.length === 0) {
+      return res.status(400).json({ error: 'No valid provider IDs provided.' });
+    }
+    setProviderOrder(cleaned);
+    return res.json(getProviderRouterSnapshot());
+  });
+
+  app.post('/api/providers/reset-cooldowns', (_req, res) => {
+    resetProviderCooldowns();
+    return res.json(getProviderRouterSnapshot());
+  });
+
+  app.post('/api/chat', async (req, res) => {
+    const chatOpId = `chat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    try {
+      if (!hasAnyAiProviderConfigured()) {
+        const msg =
+          'No AI provider keys configured on the server. Add GEMINI_API_KEY, GROQ_API_KEY, NVIDIA_API_KEY, OPENROUTER_API_KEY, HUGGINGFACE_API_KEY, OPPER_API_KEY, or OPENAI_API_KEY in Settings > Secrets.';
+        orbStateController.handleEvent({
+          type: 'system:error',
+          message: msg,
+          code: 'NO_AI_PROVIDER',
+          source: 'chat',
+        });
+        return res.status(503).json({ error: msg });
+      }
+
+      const {
+        message,
+        history = [],
+        soulContext,
+        imageBase64,
+        imageMimeType,
+      } = req.body as {
+        message?: string;
+        history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+        soulContext?: SoulContextPayload;
+        imageBase64?: string;
+        imageMimeType?: string;
+      };
+
+      if (!message?.trim() && !imageBase64) {
+        return res.status(400).json({ error: 'Message or image input is required.' });
+      }
+
+      orbStateController.handleEvent({
+        type: 'ai:thinking',
+        operationId: chatOpId,
+        label: 'Thinking...',
+      });
+
+      const systemInstruction = buildSystemInstruction(soulContext);
+
+      const contents: Content[] = [];
+      for (const turn of history.slice(-14)) {
+        if (!turn.content?.trim()) continue;
+        contents.push({
+          role: turn.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: turn.content }],
+        });
+      }
+
+      const currentParts: Part[] = [];
+      if (imageBase64 && imageMimeType) {
+        currentParts.push({
+          inlineData: {
+            mimeType: imageMimeType,
+            data: imageBase64,
+          },
+        });
+      }
+      currentParts.push({ text: message?.trim() || 'Analyze the visual input.' });
+      contents.push({ role: 'user', parts: currentParts });
+
+      const dynamicSkillMap = new Map<string, SkillPayloadItem>();
+      const dynamicDeclarations: FunctionDeclaration[] = [];
+
+      for (const s of soulContext?.skills || []) {
+        if (!s.enabled || s.kind !== 'executable' || !s.code) continue;
+        const toolName = `skill_${s.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 42)}_${dynamicDeclarations.length}`;
+        let parsedParams: FunctionDeclaration['parameters'] = {
+          type: Type.OBJECT,
+          properties: {
+            input: { type: Type.STRING, description: 'Tool input' },
+          },
+        };
+        if (s.parametersJson) {
+          try {
+            parsedParams = JSON.parse(s.parametersJson) as FunctionDeclaration['parameters'];
+          } catch {
+            // keep default
+          }
+        }
+        dynamicSkillMap.set(toolName, s);
+        dynamicDeclarations.push({
+          name: toolName,
+          description: s.description,
+          parameters: parsedParams,
+        });
+      }
+
+      const buildDynamicTools = () => [
+        { googleSearch: {} },
+        {
+          functionDeclarations: [
+            rememberFactDecl,
+            createTaskDecl,
+            forgeSkillDecl,
+            autoForgeSkillDecl,
+            manageTimerDecl,
+            triggerDiagnosticDecl,
+            controlRobotDecl,
+            desktopObserveDecl,
+            desktopControlDecl,
+            guiLaunchAppDecl,
+            guiToolRegistryDecl,
+            ...dynamicDeclarations,
+          ],
+        },
+      ];
+
+      interface ServerExecutionStep {
+        step: number;
+        kind: string;
+        title: string;
+        status: 'completed' | 'awaiting_approval' | 'error';
+        detail?: string;
+        input?: Record<string, unknown>;
+        output?: unknown;
+        durationMs?: number;
+        pipelineRunId?: string;
+      }
+
+      const toolConfig = { includeServerSideToolInvocations: true };
+      const toolActions: ToolActionResult[] = [];
+      const executionSteps: ServerExecutionStep[] = [];
+      let conversationContents: unknown[] = [...contents];
+      let finalResponse = await generateChatWithFallback({
+        model: 'gemini-4-hydrogen',
+        contents: conversationContents,
+        config: {
+          systemInstruction,
+          tools: buildDynamicTools(),
+          toolConfig,
+        },
+      });
+
+      for (let step = 0; step < 4; step++) {
+        const functionCalls = finalResponse.functionCalls;
+        const previousContent = finalResponse.candidates?.[0]?.content;
+        if (!functionCalls || functionCalls.length === 0 || !previousContent) {
+          break;
+        }
+
+        const functionResponseParts: Part[] = await Promise.all(
+          functionCalls.map(async (call) => {
+            const args = (call.args || {}) as Record<string, unknown>;
+            const callName = call.name || '';
+            const stepIndex = executionSteps.length + 1;
+
+            if (callName === 'desktop_observe') {
+              try {
+                const snap = await observeDesktop(ai, {
+                  scope: args.scope === 'window' ? 'window' : 'full',
+                  runOcr: true,
+                  runVision: true,
+                  objective: typeof args.objective === 'string' ? args.objective : undefined,
+                });
+                toolActions.push({
+                  type: 'desktop_observed',
+                  args: {
+                    activeWindow: snap.activeWindow?.title || 'None',
+                    elementsCount: snap.elements.length,
+                    transportUsed: snap.transportUsed,
+                  },
+                });
+                executionSteps.push({
+                  step: stepIndex,
+                  kind: 'desktop_observe',
+                  title: `Observe Screen (${snap.transportUsed})`,
+                  status: 'completed',
+                  detail: `${snap.elements.length} UI elements detected · Active: ${snap.activeWindow?.title || 'None'}`,
+                  output: {
+                    activeWindow: snap.activeWindow?.title,
+                    elements: snap.elements.slice(0, 12).map((e) => `${e.type}: ${e.label}`),
+                  },
+                });
+                return {
+                  functionResponse: {
+                    id: call.id,
+                    name: callName,
+                    response: {
+                      status: 'observed',
+                      transportUsed: snap.transportUsed,
+                      activeWindow: snap.activeWindow,
+                      elements: snap.elements.slice(0, 25).map((e) => ({
+                        id: e.id,
+                        type: e.type,
+                        label: e.label,
+                        source: e.source,
+                        bounds: e.bounds,
+                      })),
+                      ocrSummary: snap.ocrTextSummary.slice(0, 1500),
+                    },
+                  },
+                };
+              } catch (err) {
+                const errMsg = err instanceof Error ? err.message : String(err);
+                executionSteps.push({
+                  step: stepIndex,
+                  kind: 'desktop_observe',
+                  title: 'Observe Screen',
+                  status: 'error',
+                  detail: errMsg,
+                });
+                return {
+                  functionResponse: {
+                    id: call.id,
+                    name: callName,
+                    response: { status: 'error', error: errMsg },
+                  },
+                };
+              }
+            }
+
+            if (callName === 'desktop_control') {
+              const goal = String(args.goal || '').trim();
+              if (goal) {
+                try {
+                  const task = startAutonomousDesktopTask(ai, goal);
+                  toolActions.push({
+                    type: 'desktop_control_started',
+                    args: { taskId: task.id, goal: task.goal },
+                  });
+                  executionSteps.push({
+                    step: stepIndex,
+                    kind: 'desktop_control',
+                    title: `Desktop Agent Task: ${task.goal.slice(0, 64)}`,
+                    status: 'completed',
+                    detail: 'Autonomous desktop loop started. Live progress and approvals stream in the Desktop Agent tab.',
+                    input: { goal: task.goal },
+                    output: { taskId: task.id, status: task.status },
+                  });
+                  return {
+                    functionResponse: {
+                      id: call.id,
+                      name: callName,
+                      response: {
+                        status: 'started',
+                        taskId: task.id,
+                        capabilities: getDesktopCapabilities(),
+                        note: 'Inform the user the Desktop Agent task is running and can be monitored or stopped in the Desktop Agent tab or Companion bar.',
+                      },
+                    },
+                  };
+                } catch (err) {
+                  const errMsg = err instanceof Error ? err.message : String(err);
+                  executionSteps.push({
+                    step: stepIndex,
+                    kind: 'desktop_control',
+                    title: 'Desktop Agent Task',
+                    status: 'error',
+                    detail: errMsg,
+                  });
+                  return {
+                    functionResponse: {
+                      id: call.id,
+                      name: callName,
+                      response: { status: 'error', error: errMsg },
+                    },
+                  };
+                }
+              }
+            }
+
+            if (callName === 'gui_launch_app') {
+              const appName = String(args.appName || '').trim();
+              if (appName) {
+                const telemetry = await runAiGuiAppLaunch(ai, appName, {
+                  forceFreshLaunch: Boolean(args.forceFreshLaunch),
+                });
+                toolActions.push({
+                  type: 'gui_app_launched',
+                  args: { telemetry },
+                });
+                executionSteps.push({
+                  step: stepIndex,
+                  kind: 'gui_launch_app',
+                  title: `GUI Launch: ${appName} (${telemetry.status})`,
+                  status: telemetry.status === 'failed' || telemetry.status === 'aborted' ? 'error' : 'completed',
+                  detail:
+                    telemetry.status === 'failed' || telemetry.status === 'aborted'
+                      ? telemetry.error || telemetry.evidence
+                      : `${telemetry.evidence} (${telemetry.timings.totalLaunchMs}ms)`,
+                  durationMs: telemetry.timings.totalLaunchMs,
+                  output: telemetry,
+                });
+                return {
+                  functionResponse: {
+                    id: call.id,
+                    name: callName,
+                    response: telemetry as unknown as Record<string, unknown>,
+                  },
+                };
+              }
+            }
+
+            if (callName === 'gui_tool_registry') {
+              const toolName = typeof args.toolName === 'string' ? args.toolName.trim() : '';
+              if (!toolName) {
+                const tools = getGuiToolRegistry(ai);
+                executionSteps.push({
+                  step: stepIndex,
+                  kind: 'gui_tool_registry',
+                  title: 'Inspect Central GUI Tool Registry',
+                  status: 'completed',
+                  detail: `${tools.filter((t) => t.ready).length}/${tools.length} GUI tools ready`,
+                });
+                return {
+                  functionResponse: {
+                    id: call.id,
+                    name: callName,
+                    response: { tools, catalogueCount: appCatalogue.count() },
+                  },
+                };
+              }
+              try {
+                let parsedArgs: Record<string, unknown> = {};
+                if (typeof args.argsJson === 'string' && args.argsJson.trim()) {
+                  parsedArgs = JSON.parse(args.argsJson) as Record<string, unknown>;
+                }
+                const out = await executeGuiTool(ai, toolName, parsedArgs);
+                executionSteps.push({
+                  step: stepIndex,
+                  kind: 'gui_tool_registry',
+                  title: `GUI Tool: ${toolName}`,
+                  status: 'completed',
+                  detail: `Executed ${toolName}`,
+                  output: out,
+                });
+                return {
+                  functionResponse: {
+                    id: call.id,
+                    name: callName,
+                    response: { status: 'ok', result: out },
+                  },
+                };
+              } catch (err) {
+                const errMsg = err instanceof Error ? err.message : String(err);
+                executionSteps.push({
+                  step: stepIndex,
+                  kind: 'gui_tool_registry',
+                  title: `GUI Tool: ${toolName}`,
+                  status: 'error',
+                  detail: errMsg,
+                });
+                return {
+                  functionResponse: {
+                    id: call.id,
+                    name: callName,
+                    response: { status: 'error', error: errMsg },
+                  },
+                };
+              }
+            }
+
+            if (callName === 'auto_forge_skill') {
+              const goal = String(args.goal || '').trim();
+              if (goal) {
+                const run = await startSkillPipeline(ai, __dirname, {
+                  goal,
+                  existingSkills: soulContext?.skills,
+                  memories: soulContext?.memories,
+                  tasks: soulContext?.tasks,
+                });
+
+                toolActions.push({
+                  type: 'skill_pipeline_proposal',
+                  args: { run },
+                });
+                executionSteps.push({
+                  step: stepIndex,
+                  kind: 'skill_pipeline',
+                  title: `12-Stage Pipeline (Stages 1–4): ${run.plan?.skillName || 'Skill Plan'}`,
+                  status: 'awaiting_approval',
+                  detail:
+                    run.plan?.summary ||
+                    'Planned implementation and paused at Stage 5 Approval Gate.',
+                  input: { goal },
+                  output: run.plan
+                    ? {
+                        skillName: run.plan.skillName,
+                        filesToCreate: run.plan.filesToCreate,
+                        dependencies: run.plan.dependencies.map((d) => `${d.name}@${d.version}`),
+                      }
+                    : undefined,
+                  pipelineRunId: run.id,
+                });
+                return {
+                  functionResponse: {
+                    id: call.id,
+                    name: callName,
+                    response: {
+                      status: 'awaiting_user_approval',
+                      stage: 5,
+                      runId: run.id,
+                      plan: run.plan,
+                      inspectionSummary: run.inspectionSummary,
+                      researchSummary: run.researchSummary,
+                      note: 'Present the implementation plan (architecture, files, dependencies, permissions, security) concisely and ask the user to approve it in the Skill Forge Approval Gate before anything is installed or written.',
+                    },
+                  },
+                };
+              }
+            }
+
+            const customSkill = dynamicSkillMap.get(callName);
+            if (customSkill && customSkill.code) {
+              const exec = await executeSandboxedTool(customSkill.code, args, customSkill.name);
+              toolActions.push({
+                type: 'executed_forged_skill',
+                args: {
+                  name: customSkill.name,
+                  ok: exec.ok,
+                  durationMs: exec.durationMs,
+                },
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'forged_tool',
+                title: `Execute Skill: ${customSkill.name}`,
+                status: exec.ok ? 'completed' : 'error',
+                detail: exec.ok
+                  ? 'Ran cleanly inside isolated VM sandbox.'
+                  : exec.error || 'Skill execution failed.',
+                input: args,
+                output: exec.ok ? exec.result : { error: exec.error },
+                durationMs: exec.durationMs,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: exec.ok
+                    ? { status: 'executed', output: exec.result }
+                    : { status: 'error', error: exec.error },
+                },
+              };
+            }
+
+            if (
+              callName === 'remember_fact' ||
+              callName === 'create_task' ||
+              callName === 'forge_skill' ||
+              callName === 'manage_timer' ||
+              callName === 'run_diagnostic' ||
+              callName === 'control_robot'
+            ) {
+              toolActions.push({
+                type: callName,
+                args,
+              });
+              const stepTitles: Record<string, string> = {
+                remember_fact: 'Save to MEMORY.md',
+                create_task: 'Queue Action Item',
+                forge_skill: 'Forge Directive Skill',
+                manage_timer: 'Workspace Timer Control',
+                run_diagnostic: 'Subsystem Diagnostic',
+                control_robot: `Robot Motion: ${String(args.command || '').replace(/_/g, ' ')}`,
+              };
+              executionSteps.push({
+                step: stepIndex,
+                kind: callName,
+                title: stepTitles[callName] || callName,
+                status: 'completed',
+                detail:
+                  callName === 'remember_fact'
+                    ? String(args.fact || '')
+                    : callName === 'create_task'
+                      ? String(args.title || '')
+                      : callName === 'manage_timer'
+                        ? `${String(args.action || 'start')} ${args.label ? `"${String(args.label)}"` : ''}`.trim()
+                        : undefined,
+                input: args,
+              });
+            }
+
+            return {
+              functionResponse: {
+                id: call.id,
+                name: callName,
+                response: {
+                  status: 'executed',
+                  detail: `${callName} completed and synchronized to workspace.`,
+                },
+              },
+            };
+          }),
+        );
+
+        conversationContents = [
+          ...conversationContents,
+          previousContent,
+          {
+            role: 'user',
+            parts: functionResponseParts,
+          },
+        ];
+
+        finalResponse = await generateChatWithFallback({
+          model: 'gemini-4-hydrogen',
+          contents: conversationContents,
+          config: {
+            systemInstruction,
+            tools: buildDynamicTools(),
+            toolConfig,
+          },
+        });
+      }
+
+      const groundingChunks =
+        finalResponse.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+      const sources = groundingChunks
+        .map((chunk: { web?: { uri?: string; title?: string } }) => chunk.web)
+        .filter((w): w is { uri: string; title: string } => Boolean(w?.uri && w?.title));
+
+      if (sources.length > 0) {
+        executionSteps.push({
+          step: executionSteps.length + 1,
+          kind: 'google_search',
+          title: 'Web Search Grounding',
+          status: 'completed',
+          detail: `Grounded answer using ${sources.length} web source${sources.length === 1 ? '' : 's'}.`,
+          output: sources.slice(0, 4).map((s) => s.title),
+        });
+      }
+
+      if (finalResponse.providerMeta.fallbackFrom.length > 0) {
+        const failedChain = finalResponse.providerMeta.fallbackFrom
+          .map((f) => `${f.provider} (${f.kind})`)
+          .join(' -> ');
+        executionSteps.push({
+          step: executionSteps.length + 1,
+          kind: 'ai_provider_fallback',
+          title: `AI Quota Fallback -> ${finalResponse.providerMeta.label}`,
+          status: 'completed',
+          detail: `${failedChain} unavailable; routed to ${finalResponse.providerMeta.label} (${finalResponse.providerMeta.model}).`,
+        });
+      }
+
+      return res.json({
+        text: finalResponse.text || 'Action completed.',
+        toolActions,
+        steps: executionSteps,
+        sources,
+        providerMeta: finalResponse.providerMeta,
+      });
+    } catch (err) {
+      const errObj = err as Error & { statusCode?: number };
+      const rawMsg = err instanceof Error ? err.message : 'Failed to generate response.';
+      const isQuota =
+        errObj.statusCode === 429 || rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED');
+      const friendlyMsg = isQuota
+        ? `${rawMsg} (Wait briefly or reset provider cooldowns in Diagnostics.)`
+        : rawMsg;
+      console.error('Chat API error:', err);
+      orbStateController.handleEvent({
+        type: 'system:error',
+        message: friendlyMsg,
+        code: isQuota ? 'AI_QUOTA_EXHAUSTED' : 'CHAT_ERROR',
+        source: 'chat',
+      });
+      return res.status(isQuota ? 429 : 500).json({ error: friendlyMsg });
+    } finally {
+      orbStateController.handleEvent({
+        type: 'ai:idle',
+        operationId: chatOpId,
+      });
+    }
+  });
+
+  app.post('/api/tts', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY || !ttsAi) {
+        return res.status(503).json({ error: 'Gemini API key is not configured.' });
+      }
+
+      const { text, voiceName = 'Charon', style } = req.body as {
+        text?: string;
+        voiceName?: string;
+        style?: string;
+      };
+
+      if (!text?.trim()) {
+        return res.status(400).json({ error: 'Text is required for speech synthesis.' });
+      }
+
+      const allowedVoices = new Set(['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr']);
+      const selectedVoice = allowedVoices.has(voiceName) ? voiceName : 'Charon';
+
+      const response = await ttsAi.models.generateContent({
+        model: 'gemini-3.8-flash-lite-tts',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: text.slice(0, 2400),
+                speechMetadata: {
+                  style: style || 'Calm, articulate, composed personal AI butler',
+                },
+              },
+            ],
+          },
+        ],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName: selectedVoice },
+            },
+          },
+        },
+      });
+
+      const base64Audio =
+        response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      if (!base64Audio) {
+        return res.status(502).json({ error: 'No audio returned from speech model.' });
+      }
+
+      return res.json({
+        audioBase64: base64Audio,
+        mimeType: 'audio/wav',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'TTS generation failed.';
+      console.error('TTS API error:', err);
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/transcribe', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY || !ai) {
+        return res.status(503).json({ error: 'Gemini API key is not configured.' });
+      }
+      const { audioBase64, mimeType = 'audio/webm' } = req.body as {
+        audioBase64?: string;
+        mimeType?: string;
+      };
+      if (!audioBase64) {
+        return res.status(400).json({ error: 'Audio data is required.' });
+      }
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.5-transcribe',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: audioBase64,
+              },
+            },
+            { text: 'Transcribe this audio accurately.' },
+          ],
+        },
+      });
+      return res.json({ text: response.text || '' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Audio transcription failed.';
+      console.error('Transcribe API error:', err);
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/diagnostics/analyze', async (req, res) => {
+    const diagOpId = `diag_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    try {
+      if (!hasAnyAiProviderConfigured()) {
+        return res.status(503).json({ error: 'No AI provider key is configured on the server.' });
+      }
+      orbStateController.handleEvent({
+        type: 'ai:thinking',
+        operationId: diagOpId,
+        label: 'Analyzing Diagnostics',
+      });
+      const { metrics } = req.body as { metrics?: Record<string, unknown> };
+      const response = await generateUnifiedContent(ai, {
+        model: 'gemini-4-hydrogen',
+        contents: `Analyze these real client & server telemetry metrics for Jarvis-Soul and provide a crisp, 3-bullet operational readiness report:\n${JSON.stringify(metrics, null, 2)}`,
+        config: {
+          systemInstruction:
+            'You are Jarvis-Soul running the Ultron self-diagnostic protocol. Be strictly factual based only on the provided metrics.',
+        },
+      });
+      return res.json({
+        report: response.text || 'All monitored subsystems nominal.',
+        providerMeta: response.providerMeta,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Diagnostic analysis failed.';
+      orbStateController.handleEvent({
+        type: 'system:error',
+        message: msg,
+        code: 'DIAGNOSTIC_ERROR',
+        source: 'diagnostics',
+      });
+      return res.status(500).json({ error: msg });
+    } finally {
+      orbStateController.handleEvent({ type: 'ai:idle', operationId: diagOpId });
+    }
+  });
+
+  app.post('/api/skills/forge', async (req, res) => {
+    try {
+      if (!hasAnyAiProviderConfigured()) {
+        return res.status(503).json({ error: 'No AI provider key is configured on the server.' });
+      }
+      const { goal } = req.body as { goal?: string };
+      if (!goal?.trim()) {
+        return res.status(400).json({ error: 'Skill goal description is required.' });
+      }
+      const forged = await forgeExecutableSkill(goal.trim());
+      return res.json({ skill: forged });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Skill forging failed.';
+      console.error('Skill forge error:', err);
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/skills/invent', async (req, res) => {
+    try {
+      if (!hasAnyAiProviderConfigured()) {
+        return res.status(503).json({ error: 'No AI provider key is configured on the server.' });
+      }
+      const { soulContext } = req.body as { soulContext?: SoulContextPayload };
+      const existingNames = (soulContext?.skills || []).map((s) => s.name).join(', ') || 'None';
+      const memorySummary =
+        (soulContext?.memories || []).map((m) => m.fact).slice(0, 10).join('; ') || 'None';
+      const taskSummary =
+        (soulContext?.tasks || []).map((t) => t.title).slice(0, 10).join('; ') || 'None';
+
+      const ideaRes = await generateUnifiedContent(ai, {
+        model: 'gemini-4-hydrogen',
+        contents: [
+          'You are Jarvis-Soul performing autonomous self-improvement (ADA Protocol).',
+          `Existing skills: ${existingNames}`,
+          `User memories: ${memorySummary}`,
+          `Open tasks: ${taskSummary}`,
+          'Propose ONE practical, high-utility pure-JavaScript computational tool that you do NOT already have (e.g., engineering estimator, data/time/unit analyzer, text/code metrics tool, financial calculator, or workflow planner).',
+          'Respond with ONLY a 1-sentence tool specification goal.',
+        ].join('\n'),
+      });
+      const inventedGoal = (ideaRes.text || 'Build a JSON formatter and schema validator utility').trim();
+      const forged = await forgeExecutableSkill(inventedGoal);
+      return res.json({ skill: forged, inventedGoal });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Autonomous skill invention failed.';
+      console.error('Skill invent error:', err);
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/skills/test', async (req, res) => {
+    try {
+      const { code, args, skillName } = req.body as {
+        code?: string;
+        args?: Record<string, unknown>;
+        skillName?: string;
+      };
+      if (!code?.trim()) {
+        return res.status(400).json({ error: 'Executable skill code is required.' });
+      }
+      const result = await executeSandboxedTool(code, args || {}, skillName);
+      return res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Sandbox test failed.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // --- 12-Stage Autonomous Skill Engineering Pipeline Routes ---
+  app.get('/api/skills/pipeline', (_req, res) => {
+    return res.json({ runs: listPipelineRuns() });
+  });
+
+  app.get('/api/skills/pipeline/:runId', (req, res) => {
+    const run = getPipelineRun(req.params.runId);
+    if (!run) return res.status(404).json({ error: 'Pipeline run not found.' });
+    return res.json({ run });
+  });
+
+  app.post('/api/skills/pipeline/start', async (req, res) => {
+    try {
+      if (!hasAnyAiProviderConfigured()) {
+        return res.status(503).json({ error: 'No AI provider key is configured on the server.' });
+      }
+      const { goal, soulContext } = req.body as {
+        goal?: string;
+        soulContext?: SoulContextPayload;
+      };
+      if (!goal?.trim()) {
+        return res.status(400).json({ error: 'Skill goal is required.' });
+      }
+      const run = await startSkillPipeline(ai, __dirname, {
+        goal: goal.trim(),
+        existingSkills: soulContext?.skills,
+        memories: soulContext?.memories,
+        tasks: soulContext?.tasks,
+      });
+      return res.json({ run });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Pipeline start failed.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/skills/pipeline/invent', async (req, res) => {
+    try {
+      if (!hasAnyAiProviderConfigured()) {
+        return res.status(503).json({ error: 'No AI provider key is configured on the server.' });
+      }
+      const { soulContext } = req.body as { soulContext?: SoulContextPayload };
+      const existingNames = (soulContext?.skills || []).map((s) => s.name).join(', ') || 'None';
+      const memorySummary =
+        (soulContext?.memories || []).map((m) => m.fact).slice(0, 10).join('; ') || 'None';
+      const taskSummary =
+        (soulContext?.tasks || []).map((t) => t.title).slice(0, 10).join('; ') || 'None';
+
+      const ideaRes = await generateUnifiedContent(ai, {
+        model: 'gemini-4-hydrogen',
+        contents: [
+          'You are Jarvis-Soul performing autonomous capability discovery (12-Stage Skill Pipeline).',
+          `Existing skills: ${existingNames}`,
+          `User memories: ${memorySummary}`,
+          `Open tasks: ${taskSummary}`,
+          'Propose ONE practical, high-utility tool capability that you do NOT already have (e.g., workspace file organizer with duplicate handling, engineering estimator, JSON/CSV schema analyzer, financial calculator, or schedule parser).',
+          'Respond with ONLY a 1-sentence tool specification goal.',
+        ].join('\n'),
+      });
+      const inventedGoal = (
+        ideaRes.text || 'Build a workspace file organizer that categorizes files, resolves duplicates, and outputs a summary report'
+      ).trim();
+
+      const run = await startSkillPipeline(ai, __dirname, {
+        goal: inventedGoal,
+        existingSkills: soulContext?.skills,
+        memories: soulContext?.memories,
+        tasks: soulContext?.tasks,
+      });
+      return res.json({ run, inventedGoal });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Autonomous skill invention failed.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/skills/pipeline/:runId/approve', async (req, res) => {
+    try {
+      if (!hasAnyAiProviderConfigured()) {
+        return res.status(503).json({ error: 'No AI provider key is configured on the server.' });
+      }
+      const { approvedDependencies, rejectedDependencies, restrictedPermissions } = req.body as {
+        approvedDependencies?: string[];
+        rejectedDependencies?: string[];
+        restrictedPermissions?: SkillPermissionKey[];
+      };
+      const existing = getPipelineRun(req.params.runId);
+      if (!existing || !existing.plan) {
+        return res.status(404).json({ error: 'Pipeline run or plan not found.' });
+      }
+      if (rejectedDependencies && rejectedDependencies.length > 0) {
+        const revised = await executeApprovedPipeline(ai, __dirname, req.params.runId, {
+          approvedDependencies,
+          rejectedDependencies,
+          restrictedPermissions,
+        });
+        return res.json({ run: revised });
+      }
+      existing.status = 'running';
+      existing.currentStage = 6;
+      void executeApprovedPipeline(ai, __dirname, req.params.runId, {
+        approvedDependencies,
+        rejectedDependencies,
+        restrictedPermissions,
+      }).catch((err) => {
+        console.error('Background pipeline execution error:', err);
+      });
+      return res.json({ run: existing });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Pipeline execution failed.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/skills/pipeline/:runId/revise', async (req, res) => {
+    try {
+      if (!hasAnyAiProviderConfigured()) {
+        return res.status(503).json({ error: 'No AI provider key is configured on the server.' });
+      }
+      const { modificationNotes, rejectedDependencies, restrictedPermissions } = req.body as {
+        modificationNotes?: string;
+        rejectedDependencies?: string[];
+        restrictedPermissions?: SkillPermissionKey[];
+      };
+      const run = await reviseSkillPlan(ai, __dirname, req.params.runId, {
+        modificationNotes,
+        rejectedDependencies,
+        restrictedPermissions,
+      });
+      return res.json({ run });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Plan revision failed.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/skills/pipeline/:runId/reject', (req, res) => {
+    try {
+      const { reason } = req.body as { reason?: string };
+      const run = rejectSkillPlan(req.params.runId, reason);
+      return res.json({ run });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Plan rejection failed.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/skills/files/:slug', (req, res) => {
+    try {
+      const files = getActiveSkillFiles(__dirname, req.params.slug);
+      if (!files) return res.status(404).json({ error: 'Active skill directory not found.' });
+      return res.json({ files });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to read skill files.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // --- Autonomous Desktop Control Agent Routes ---
+  app.get('/api/desktop/status', (_req, res) => {
+    return res.json(getDesktopRuntimeStatus());
+  });
+
+  app.get('/api/desktop/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const sendEvent = (payload: unknown) => {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    sendEvent({
+      status: getDesktopRuntimeStatus(),
+      timestamp: new Date().toISOString(),
+    });
+
+    const onUpdate = (evt: unknown) => sendEvent(evt);
+    desktopEvents.on('update', onUpdate);
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 20000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      desktopEvents.off('update', onUpdate);
+    });
+  });
+
+  app.post('/api/desktop/electron/register', (req, res) => {
+    try {
+      const { bridgeUrl, token, platform, displays, emergencyStopHotkey } = req.body as {
+        bridgeUrl?: string;
+        token?: string;
+        platform?: string;
+        displays?: Array<{
+          id: string;
+          label: string;
+          bounds: { x: number; y: number; width: number; height: number };
+          workArea: { x: number; y: number; width: number; height: number };
+          scaleFactor: number;
+          isPrimary: boolean;
+        }>;
+        emergencyStopHotkey?: string;
+      };
+      if (!bridgeUrl || !token || !platform) {
+        return res.status(400).json({ error: 'bridgeUrl, token, and platform are required.' });
+      }
+      registerElectronBridge({
+        bridgeUrl,
+        token,
+        platform,
+        displays,
+        emergencyStopHotkey,
+      });
+      desktopEvents.emit('update', {
+        status: getDesktopRuntimeStatus(),
+        timestamp: new Date().toISOString(),
+      });
+      return res.json({ ok: true, capabilities: getDesktopCapabilities() });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Registration failed.' });
+    }
+  });
+
+  app.post('/api/desktop/vision-frame', (req, res) => {
+    const { base64, mimeType, width, height, scaleFactor, sourceLabel } = req.body as {
+      base64?: string;
+      mimeType?: string;
+      width?: number;
+      height?: number;
+      scaleFactor?: number;
+      sourceLabel?: string;
+    };
+    if (!base64) {
+      return res.status(400).json({ error: 'base64 frame is required.' });
+    }
+    const stored = pushBrowserVisionFrame({
+      base64,
+      mimeType,
+      width,
+      height,
+      scaleFactor,
+      sourceLabel,
+    });
+    return res.json({ ok: true, timestamp: stored.timestamp });
+  });
+
+  app.post('/api/desktop/observe', async (req, res) => {
+    try {
+      const { scope, displayId, windowTitle, region, runOcr, runVision, objective } = req.body as {
+        scope?: 'full' | 'window' | 'region';
+        displayId?: string;
+        windowTitle?: string;
+        region?: { x: number; y: number; width: number; height: number };
+        runOcr?: boolean;
+        runVision?: boolean;
+        objective?: string;
+      };
+      const snapshot = await observeDesktop(ai, {
+        scope,
+        displayId,
+        windowTitle,
+        region,
+        runOcr,
+        runVision: Boolean(runVision && hasAnyAiProviderConfigured()),
+        objective,
+      });
+      desktopEvents.emit('update', {
+        status: getDesktopRuntimeStatus(),
+        timestamp: new Date().toISOString(),
+      });
+      return res.json({ snapshot });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Desktop observation failed.' });
+    }
+  });
+
+  app.get('/api/desktop/windows', async (_req, res) => {
+    try {
+      const windows = await executeAppControl({ action: 'list_windows' });
+      return res.json({ windows });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to enumerate windows.' });
+    }
+  });
+
+  app.get('/api/desktop/apps', async (_req, res) => {
+    try {
+      const apps = await executeAppControl({ action: 'list_apps' });
+      return res.json({ apps });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to list installed apps.' });
+    }
+  });
+
+  app.post('/api/desktop/action', async (req, res) => {
+    try {
+      const { kind, payload, skipApprovalCheck } = req.body as {
+        kind: 'mouse' | 'keyboard' | 'app' | 'clipboard_read' | 'clipboard_write';
+        payload?: Record<string, unknown>;
+        skipApprovalCheck?: boolean;
+      };
+      const gemini = ai;
+      if (kind === 'mouse') {
+        if (!payload || typeof payload.action !== 'string') {
+          return res.status(400).json({ error: 'Mouse action payload must include a valid action string.' });
+        }
+        const result = await executeDirectMouseAction(
+          gemini,
+          payload as unknown as MouseActionParams,
+          { skipApprovalCheck },
+        );
+        return res.json({ ok: true, result });
+      }
+      if (kind === 'keyboard') {
+        if (!payload || typeof payload.action !== 'string') {
+          return res.status(400).json({ error: 'Keyboard action payload must include a valid action string.' });
+        }
+        const result = await executeDirectKeyboardAction(
+          gemini,
+          payload as unknown as KeyboardActionParams,
+          { skipApprovalCheck },
+        );
+        return res.json({ ok: true, result });
+      }
+      if (kind === 'app') {
+        if (!payload || typeof payload.action !== 'string') {
+          return res.status(400).json({ error: 'App control payload must include a valid action string.' });
+        }
+        const result = await executeAppControl(
+          payload as unknown as AppControlParams,
+          { skipApprovalCheck },
+        );
+        return res.json({ ok: true, result });
+      }
+      if (kind === 'clipboard_read') {
+        if (!isElectronBridgeConnected()) {
+          return res.status(400).json({ error: 'Clipboard access requires Electron desktop shell.' });
+        }
+        if (!skipApprovalCheck) {
+          return res.status(403).json({ error: 'Explicit approval required before reading system clipboard.' });
+        }
+        const clip = await electronBridgeClient.readClipboard();
+        return res.json({ ok: true, result: clip });
+      }
+      if (kind === 'clipboard_write') {
+        if (!isElectronBridgeConnected()) {
+          return res.status(400).json({ error: 'Clipboard write requires Electron desktop shell.' });
+        }
+        if (!skipApprovalCheck) {
+          return res.status(403).json({ error: 'Explicit approval required before writing to system clipboard.' });
+        }
+        const clip = await electronBridgeClient.writeClipboard(String(payload?.text || ''));
+        return res.json({ ok: true, result: clip });
+      }
+      return res.status(400).json({ error: 'Unsupported desktop action kind.' });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Desktop action failed.' });
+    }
+  });
+
+  app.get('/api/desktop/agent/tasks', (_req, res) => {
+    return res.json({ tasks: listDesktopTasks() });
+  });
+
+  app.get('/api/desktop/agent/:taskId', (req, res) => {
+    const task = getDesktopTask(req.params.taskId);
+    if (!task) return res.status(404).json({ error: 'Desktop task not found.' });
+    return res.json({ task });
+  });
+
+  app.post('/api/desktop/agent/start', (req, res) => {
+    try {
+      if (!hasAnyAiProviderConfigured()) {
+        return res.status(503).json({ error: 'No AI provider key is configured on the server.' });
+      }
+      const { goal } = req.body as { goal?: string };
+      if (!goal?.trim()) {
+        return res.status(400).json({ error: 'A desktop task goal is required.' });
+      }
+      const task = startAutonomousDesktopTask(ai, goal.trim());
+      return res.json({ task });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to start desktop task.' });
+    }
+  });
+
+  app.post('/api/desktop/agent/:taskId/approve', (req, res) => {
+    try {
+      const { approved, approveAllSafeForTask } = req.body as {
+        approved?: boolean;
+        approveAllSafeForTask?: boolean;
+      };
+      const task = resolveDesktopApproval(req.params.taskId, {
+        approved: Boolean(approved),
+        approveAllSafeForTask: Boolean(approveAllSafeForTask),
+      });
+      return res.json({ task });
+    } catch (err) {
+      return res.status(404).json({ error: err instanceof Error ? err.message : 'Approval resolution failed.' });
+    }
+  });
+
+  app.post('/api/desktop/agent/:taskId/pause', (req, res) => {
+    try {
+      return res.json({ task: pauseDesktopTask(req.params.taskId) });
+    } catch (err) {
+      return res.status(404).json({ error: err instanceof Error ? err.message : 'Pause failed.' });
+    }
+  });
+
+  app.post('/api/desktop/agent/:taskId/resume', (req, res) => {
+    try {
+      return res.json({ task: resumeDesktopTask(req.params.taskId) });
+    } catch (err) {
+      return res.status(404).json({ error: err instanceof Error ? err.message : 'Resume failed.' });
+    }
+  });
+
+  app.post('/api/desktop/emergency-stop', (req, res) => {
+    const { reason } = (req.body || {}) as { reason?: string };
+    const status = triggerGlobalEmergencyStop(reason || 'Emergency Stop triggered');
+    return res.json({ ok: true, status });
+  });
+
+  app.post('/api/desktop/emergency-reset', (_req, res) => {
+    const status = resetGlobalEmergencyStop();
+    return res.json({ ok: true, status });
+  });
+
+  // --- Ultra-Fast GUI Launch Engine & Tool Registry Routes ---
+  app.get('/api/desktop/tools', (_req, res) => {
+    return res.json({ tools: getGuiToolRegistry(ai) });
+  });
+
+  app.post('/api/desktop/tools/execute', async (req, res) => {
+    try {
+      const { toolName, args } = (req.body || {}) as {
+        toolName?: string;
+        args?: Record<string, unknown>;
+      };
+      if (!toolName || typeof toolName !== 'string') {
+        return res.status(400).json({ error: 'toolName string is required.' });
+      }
+      const result = await executeGuiTool(ai, toolName.trim(), args || {});
+      return res.json({ ok: true, result });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'GUI tool execution failed.',
+      });
+    }
+  });
+
+  app.post('/api/desktop/gui-launch', async (req, res) => {
+    try {
+      const { appName, forceFreshLaunch, skipAiPlanner } = (req.body || {}) as {
+        appName?: string;
+        forceFreshLaunch?: boolean;
+        skipAiPlanner?: boolean;
+      };
+      if (!appName || typeof appName !== 'string' || !appName.trim()) {
+        return res.status(400).json({ error: 'appName is required.' });
+      }
+      const telemetry = await runAiGuiAppLaunch(ai, appName.trim(), {
+        forceFreshLaunch: Boolean(forceFreshLaunch),
+        skipAiPlanner: Boolean(skipAiPlanner),
+      });
+      return res.json({ ok: telemetry.status === 'succeeded' || telemetry.status === 'focused_existing', telemetry });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'GUI launch request failed.',
+      });
+    }
+  });
+
+  app.get('/api/desktop/catalogue', (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (q) {
+      return res.json({ lookup: appCatalogue.lookup(q), entries: appCatalogue.list() });
+    }
+    return res.json({ entries: appCatalogue.list() });
+  });
+
+  app.post('/api/desktop/catalogue', (req, res) => {
+    try {
+      const { displayName, searchName, aliases, category, processHints, windowTitleHints } =
+        (req.body || {}) as {
+          displayName?: string;
+          searchName?: string;
+          aliases?: string[];
+          category?: string;
+          processHints?: string[];
+          windowTitleHints?: string[];
+        };
+      if (!displayName || typeof displayName !== 'string' || !displayName.trim()) {
+        return res.status(400).json({ error: 'displayName is required.' });
+      }
+      const entry = appCatalogue.upsertEntry({
+        displayName: displayName.trim().slice(0, 80),
+        searchName: typeof searchName === 'string' && searchName.trim() ? searchName.trim().slice(0, 80) : displayName.trim().slice(0, 80),
+        aliases: Array.isArray(aliases) ? aliases.map((s) => String(s).trim()).filter(Boolean).slice(0, 12) : undefined,
+        category: typeof category === 'string' && category.trim() ? category.trim().slice(0, 32) : 'custom',
+        processHints: Array.isArray(processHints) ? processHints.map((s) => String(s).trim()).filter(Boolean).slice(0, 8) : undefined,
+        windowTitleHints: Array.isArray(windowTitleHints) ? windowTitleHints.map((s) => String(s).trim()).filter(Boolean).slice(0, 8) : undefined,
+      });
+      return res.json({ ok: true, entry });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to update app catalogue.',
+      });
+    }
+  });
+
+  app.get('/api/desktop/launch-metrics', (_req, res) => {
+    return res.json({
+      latest: getLatestLaunchTelemetry(),
+      recent: getRecentLaunchTelemetry(20),
+    });
+  });
+
+  app.post('/api/desktop/benchmark', async (req, res) => {
+    try {
+      const { apps, repetitions } = (req.body || {}) as {
+        apps?: string[];
+        repetitions?: number;
+      };
+      const cleanApps = Array.isArray(apps)
+        ? apps.map((a) => String(a).trim()).filter(Boolean).slice(0, 8)
+        : undefined;
+      const report = await runGuiAcceptanceBenchmarkSuite(ai, {
+        apps: cleanApps,
+        repetitions: typeof repetitions === 'number' ? Math.max(1, Math.min(10, repetitions)) : 5,
+        skipAiPlanner: true,
+      });
+      return res.json(report);
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Benchmark execution failed.',
+      });
+    }
+  });
+
+  // --- Floating Neural AI Orb Lifecycle, Settings, Commands & SSE Stream ---
+  app.get('/api/orb/state', (_req, res) => {
+    return res.json({
+      state: orbStateController.getSnapshot(),
+      settings: orbStateController.getSettings(),
+    });
+  });
+
+  app.get('/api/orb/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const writePacket = (packet: Record<string, unknown>) => {
+      res.write(`data: ${JSON.stringify(packet)}\n\n`);
+    };
+
+    writePacket({
+      type: 'initial',
+      state: orbStateController.getSnapshot(),
+      settings: orbStateController.getSettings(),
+      timestamp: new Date().toISOString(),
+    });
+
+    const onState = (state: unknown) => {
+      writePacket({ type: 'state', state, timestamp: new Date().toISOString() });
+    };
+    const onSettings = (settings: unknown) => {
+      writePacket({ type: 'settings', settings, timestamp: new Date().toISOString() });
+    };
+    const onCommand = (cmd: Record<string, unknown>) => {
+      writePacket({ type: 'command', ...cmd });
+    };
+
+    orbStateController.on('state', onState);
+    orbStateController.on('settings', onSettings);
+    orbStateController.on('command', onCommand);
+
+    const keepAlive = setInterval(() => {
+      res.write(': ping\n\n');
+    }, 20000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      orbStateController.off('state', onState);
+      orbStateController.off('settings', onSettings);
+      orbStateController.off('command', onCommand);
+    });
+  });
+
+  app.post('/api/orb/settings', (req, res) => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      return res.status(400).json({ error: 'Orb settings payload must be an object.' });
+    }
+    const settings = orbStateController.updateSettings(req.body as Partial<OrbSettings>);
+    return res.json({ ok: true, settings });
+  });
+
+  app.post('/api/orb/settings/reset-position', (_req, res) => {
+    const settings = orbStateController.resetSettingsPosition();
+    return res.json({ ok: true, settings });
+  });
+
+  const ALLOWED_ORB_EVENT_TYPES = new Set([
+    'voice:listening-started',
+    'voice:listening-ended',
+    'voice:speech-started',
+    'voice:speech-finished',
+    'voice:audio-level',
+    'ai:thinking',
+    'ai:idle',
+    'system:error',
+    'system:error-acknowledged',
+    'desktop:action-started',
+    'desktop:action-progress',
+    'desktop:action-completed',
+    'desktop:action-failed',
+    'desktop:action-cancelled',
+    'skill:creation-started',
+    'skill:planning',
+    'skill:generating',
+    'skill:installing',
+    'skill:testing',
+    'skill:completed',
+    'skill:failed',
+  ]);
+
+  app.post('/api/orb/event', (req, res) => {
+    const body = req.body as Partial<OrbLifecycleEvent> | undefined;
+    if (!body || typeof body.type !== 'string' || !ALLOWED_ORB_EVENT_TYPES.has(body.type)) {
+      return res.status(400).json({ error: 'Valid Orb lifecycle event type is required.' });
+    }
+    if (
+      body.type !== 'voice:audio-level' &&
+      body.type !== 'system:error' &&
+      body.type !== 'system:error-acknowledged' &&
+      (!('operationId' in body) || typeof body.operationId !== 'string' || !body.operationId.trim())
+    ) {
+      return res.status(400).json({ error: 'operationId string is required for this event.' });
+    }
+    const state = orbStateController.handleEvent(body as OrbLifecycleEvent);
+    return res.json({ ok: true, state });
+  });
+
+  app.post('/api/orb/error/ack', (req, res) => {
+    const { errorId } = (req.body || {}) as { errorId?: string };
+    const state = orbStateController.handleEvent({
+      type: 'system:error-acknowledged',
+      errorId: typeof errorId === 'string' && errorId.trim() ? errorId.trim() : undefined,
+    });
+    return res.json({ ok: true, state });
+  });
+
+  const ALLOWED_ORB_COMMANDS = new Set<OrbMenuCommand>([
+    'open-chat',
+    'activate-voice',
+    'stop-operation',
+    'view-task',
+    'open-settings',
+    'toggle-mute',
+    'ack-error',
+  ]);
+
+  app.post('/api/orb/command', (req, res) => {
+    const { command, payload } = (req.body || {}) as {
+      command?: OrbMenuCommand;
+      payload?: Record<string, unknown>;
+    };
+    if (!command || !ALLOWED_ORB_COMMANDS.has(command)) {
+      return res.status(400).json({ error: 'Valid Orb command is required.' });
+    }
+    if (command === 'stop-operation') {
+      triggerGlobalEmergencyStop('Stopped via Floating Neural Orb');
+    }
+    orbStateController.dispatchCommand(command, payload);
+    return res.json({
+      ok: true,
+      state: orbStateController.getSnapshot(),
+      settings: orbStateController.getSettings(),
+    });
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    if (fs.existsSync(distPath)) {
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
+  }
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (request, socket, head) => {
+    const url = request.url || '';
+    if (url.startsWith('/api/live')) {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+      });
+    }
+  });
+
+  wss.on('connection', (clientWs: WebSocket) => {
+    let liveSession: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
+    let isClosed = false;
+    const liveListeningOpId = `live_mic_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    let listeningActive = false;
+
+    const endLiveListening = () => {
+      if (listeningActive) {
+        listeningActive = false;
+        orbStateController.handleEvent({
+          type: 'voice:listening-ended',
+          operationId: liveListeningOpId,
+        });
+      }
+    };
+
+    const sendJson = (payload: Record<string, unknown>) => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify(payload));
+      }
+    };
+
+    clientWs.on('message', async (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString()) as {
+          type: string;
+          audio?: string;
+          video?: string;
+          text?: string;
+          voiceName?: string;
+          soulContext?: SoulContextPayload;
+        };
+
+        if (msg.type === 'init' && !liveSession) {
+          if (!process.env.GEMINI_API_KEY || !liveAi) {
+            const errMsg = 'GEMINI_API_KEY not configured on server for Live audio.';
+            orbStateController.handleEvent({
+              type: 'system:error',
+              message: errMsg,
+              code: 'LIVE_NO_API_KEY',
+              source: 'live_voice',
+            });
+            sendJson({ type: 'error', error: errMsg });
+            return;
+          }
+
+          const allowedVoices = new Set(['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr']);
+          const voiceName =
+            msg.voiceName && allowedVoices.has(msg.voiceName) ? msg.voiceName : 'Charon';
+
+          const liveSkillMap = new Map<string, SkillPayloadItem>();
+          const liveDynamicDecls: FunctionDeclaration[] = [];
+
+          for (const s of msg.soulContext?.skills || []) {
+            if (!s.enabled || s.kind !== 'executable' || !s.code) continue;
+            const toolName = `skill_${s.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 42)}_${liveDynamicDecls.length}`;
+            let parsedParams: FunctionDeclaration['parameters'] = {
+              type: Type.OBJECT,
+              properties: { input: { type: Type.STRING, description: 'Tool input' } },
+            };
+            if (s.parametersJson) {
+              try {
+                parsedParams = JSON.parse(s.parametersJson) as FunctionDeclaration['parameters'];
+              } catch {
+                // fallback
+              }
+            }
+            liveSkillMap.set(toolName, s);
+            liveDynamicDecls.push({
+              name: toolName,
+              description: s.description,
+              behavior: Behavior.NON_BLOCKING,
+              parameters: parsedParams,
+            });
+          }
+
+          const buildLiveTools = () => [
+            {
+              functionDeclarations: [
+                liveRememberFactDecl,
+                liveCreateTaskDecl,
+                liveManageTimerDecl,
+                liveAutoForgeSkillDecl,
+                liveControlRobotDecl,
+                liveDesktopObserveDecl,
+                liveDesktopControlDecl,
+                liveGuiLaunchAppDecl,
+                ...liveDynamicDecls,
+              ],
+            },
+          ];
+
+          liveSession = await liveAi.live.connect({
+            model: 'gemini-4-live',
+            config: {
+              responseModalities: [Modality.AUDIO],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName },
+                },
+              },
+              inputAudioTranscription: {},
+              outputAudioTranscription: {},
+              tools: buildLiveTools(),
+              systemInstruction: buildSystemInstruction(msg.soulContext),
+            },
+            callbacks: {
+              onmessage: async (message: LiveServerMessage) => {
+                if (isClosed) return;
+                const content = message.serverContent;
+
+                if (content?.inputTranscription?.text) {
+                  sendJson({
+                    type: 'inputTranscript',
+                    text: content.inputTranscription.text,
+                  });
+                }
+                if (content?.outputTranscription?.text) {
+                  sendJson({
+                    type: 'outputTranscript',
+                    text: content.outputTranscription.text,
+                  });
+                }
+
+                for (const part of content?.modelTurn?.parts ?? []) {
+                  if (part.inlineData?.data) {
+                    sendJson({ type: 'audio', data: part.inlineData.data });
+                  }
+                }
+
+                if (content?.interrupted) {
+                  sendJson({ type: 'interrupted' });
+                }
+
+                if (content?.turnComplete) {
+                  sendJson({ type: 'turnComplete' });
+                }
+
+                for (const call of message.toolCall?.functionCalls ?? []) {
+                  const callName = call.name || '';
+                  const callArgs = (call.args || {}) as Record<string, unknown>;
+
+                  if (callName === 'auto_forge_skill') {
+                    const goal = String(callArgs.goal || '').trim();
+                    if (goal) {
+                      try {
+                        const run = await startSkillPipeline(ai, __dirname, {
+                          goal,
+                          existingSkills: msg.soulContext?.skills,
+                          memories: msg.soulContext?.memories,
+                          tasks: msg.soulContext?.tasks,
+                        });
+                        sendJson({
+                          type: 'toolAction',
+                          action: { type: 'skill_pipeline_proposal', args: { run } },
+                        });
+                        liveSession?.sendToolResponse({
+                          functionResponses: [
+                            {
+                              id: call.id,
+                              name: callName,
+                              response: {
+                                status: 'awaiting_user_approval',
+                                stage: 5,
+                                runId: run.id,
+                                skillName: run.plan?.skillName,
+                                summary: run.plan?.summary,
+                                note: 'Tell the user you prepared the implementation plan and are waiting for their approval in the Skill Forge Approval Gate before installing or creating files.',
+                              },
+                            },
+                          ],
+                        });
+                      } catch (err) {
+                        liveSession?.sendToolResponse({
+                          functionResponses: [
+                            {
+                              id: call.id,
+                              name: callName,
+                              response: {
+                                status: 'error',
+                                error: err instanceof Error ? err.message : 'Pipeline planning failed',
+                              },
+                            },
+                          ],
+                        });
+                      }
+                      continue;
+                    }
+                  }
+
+                  const customSkill = liveSkillMap.get(callName);
+                  if (customSkill && customSkill.code) {
+                    const exec = await executeSandboxedTool(customSkill.code, callArgs, customSkill.name);
+                    sendJson({
+                      type: 'toolAction',
+                      action: {
+                        type: 'executed_forged_skill',
+                        args: {
+                          name: customSkill.name,
+                          ok: exec.ok,
+                          durationMs: exec.durationMs,
+                        },
+                      },
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: exec.ok
+                            ? { status: 'executed', output: exec.result }
+                            : { status: 'error', error: exec.error },
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'desktop_observe') {
+                    try {
+                      const snap = await observeDesktop(ai, {
+                        scope: callArgs.scope === 'window' ? 'window' : 'full',
+                        runOcr: true,
+                        runVision: true,
+                        objective: typeof callArgs.objective === 'string' ? callArgs.objective : undefined,
+                      });
+                      sendJson({
+                        type: 'toolAction',
+                        action: {
+                          type: 'desktop_observed',
+                          args: {
+                            activeWindow: snap.activeWindow?.title || 'None',
+                            elementsCount: snap.elements.length,
+                          },
+                        },
+                      });
+                      liveSession?.sendToolResponse({
+                        functionResponses: [
+                          {
+                            id: call.id,
+                            name: callName,
+                            response: {
+                              status: 'observed',
+                              transportUsed: snap.transportUsed,
+                              activeWindow: snap.activeWindow,
+                              elements: snap.elements.slice(0, 15).map((e) => ({
+                                id: e.id,
+                                type: e.type,
+                                label: e.label,
+                              })),
+                              ocrSummary: snap.ocrTextSummary.slice(0, 1000),
+                            },
+                          },
+                        ],
+                      });
+                    } catch (err) {
+                      liveSession?.sendToolResponse({
+                        functionResponses: [
+                          {
+                            id: call.id,
+                            name: callName,
+                            response: {
+                              status: 'error',
+                              error: err instanceof Error ? err.message : 'Screen observation failed',
+                            },
+                          },
+                        ],
+                      });
+                    }
+                    continue;
+                  }
+
+                  if (callName === 'desktop_control') {
+                    const goal = String(callArgs.goal || '').trim();
+                    if (goal) {
+                      try {
+                        const task = startAutonomousDesktopTask(ai, goal);
+                        sendJson({
+                          type: 'toolAction',
+                          action: {
+                            type: 'desktop_control_started',
+                            args: { taskId: task.id, goal: task.goal },
+                          },
+                        });
+                        liveSession?.sendToolResponse({
+                          functionResponses: [
+                            {
+                              id: call.id,
+                              name: callName,
+                              response: {
+                                status: 'started',
+                                taskId: task.id,
+                                goal: task.goal,
+                                note: 'Give a brief natural spoken confirmation that you started the desktop task and will request approval for any risky step.',
+                              },
+                            },
+                          ],
+                        });
+                      } catch (err) {
+                        liveSession?.sendToolResponse({
+                          functionResponses: [
+                            {
+                              id: call.id,
+                              name: callName,
+                              response: {
+                                status: 'error',
+                                error: err instanceof Error ? err.message : 'Unable to start desktop task',
+                              },
+                            },
+                          ],
+                        });
+                      }
+                      continue;
+                    }
+                  }
+
+                  if (callName === 'gui_launch_app') {
+                    const appName = String(callArgs.appName || '').trim();
+                    if (appName) {
+                      try {
+                        const telemetry = await runAiGuiAppLaunch(ai, appName, {
+                          forceFreshLaunch: Boolean(callArgs.forceFreshLaunch),
+                        });
+                        sendJson({
+                          type: 'toolAction',
+                          action: {
+                            type: 'gui_app_launched',
+                            args: { telemetry },
+                          },
+                        });
+                        liveSession?.sendToolResponse({
+                          functionResponses: [
+                            {
+                              id: call.id,
+                              name: callName,
+                              response: telemetry as unknown as Record<string, unknown>,
+                            },
+                          ],
+                        });
+                      } catch (err) {
+                        liveSession?.sendToolResponse({
+                          functionResponses: [
+                            {
+                              id: call.id,
+                              name: callName,
+                              response: {
+                                status: 'failed',
+                                error: err instanceof Error ? err.message : 'GUI launch failed',
+                              },
+                            },
+                          ],
+                        });
+                      }
+                      continue;
+                    }
+                  }
+
+                  if (
+                    callName === 'remember_fact' ||
+                    callName === 'create_task' ||
+                    callName === 'manage_timer' ||
+                    callName === 'control_robot'
+                  ) {
+                    sendJson({
+                      type: 'toolAction',
+                      action: { type: callName, args: callArgs },
+                    });
+                  }
+                  liveSession?.sendToolResponse({
+                    functionResponses: [
+                      {
+                        id: call.id,
+                        name: callName,
+                        response: { status: 'executed' },
+                      },
+                    ],
+                  });
+                }
+              },
+              onerror: (err: unknown) => {
+                console.error('Gemini Live error:', err);
+                const errMsg = err instanceof Error ? err.message : 'Live session error.';
+                endLiveListening();
+                orbStateController.handleEvent({
+                  type: 'system:error',
+                  message: errMsg,
+                  code: 'LIVE_SESSION_ERROR',
+                  source: 'live_voice',
+                });
+                sendJson({
+                  type: 'error',
+                  error: errMsg,
+                });
+              },
+              onclose: () => {
+                endLiveListening();
+                if (!isClosed) {
+                  sendJson({ type: 'closed' });
+                }
+              },
+            },
+          });
+
+          listeningActive = true;
+          orbStateController.handleEvent({
+            type: 'voice:listening-started',
+            operationId: liveListeningOpId,
+            label: 'Listening (Live Audio)',
+          });
+          sendJson({ type: 'ready' });
+          return;
+        }
+
+        if (!liveSession) return;
+
+        if (msg.type === 'audio' && msg.audio) {
+          liveSession.sendRealtimeInput({
+            audio: { data: msg.audio, mimeType: 'audio/pcm;rate=16000' },
+          });
+        } else if (msg.type === 'video' && msg.video) {
+          liveSession.sendRealtimeInput({
+            video: { data: msg.video, mimeType: 'image/jpeg' },
+          });
+        } else if (msg.type === 'text' && msg.text) {
+          liveSession.sendRealtimeInput({
+            text: msg.text,
+          });
+        } else if (msg.type === 'contextUpdate' && msg.soulContext) {
+          liveSession.sendContextUpdate({
+            systemInstruction: buildSystemInstruction(msg.soulContext),
+          });
+        }
+      } catch (err) {
+        console.error('WebSocket message error:', err);
+        const errMsg = err instanceof Error ? err.message : 'Live bridge error.';
+        endLiveListening();
+        orbStateController.handleEvent({
+          type: 'system:error',
+          message: errMsg,
+          code: 'LIVE_BRIDGE_ERROR',
+          source: 'live_voice',
+        });
+        sendJson({
+          type: 'error',
+          error: errMsg,
+        });
+      }
+    });
+
+    clientWs.on('close', () => {
+      isClosed = true;
+      endLiveListening();
+      try {
+        liveSession?.close();
+      } catch {
+        // ignore close error
+      }
+      liveSession = null;
+    });
+  });
+
+  server.on('close', () => {
+    orbStateController.clearTransientOperationsOnShutdown();
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Jarvis-Soul server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

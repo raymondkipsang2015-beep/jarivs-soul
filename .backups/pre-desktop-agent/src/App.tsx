@@ -1,0 +1,1487 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, User } from 'firebase/auth';
+import {
+  auth,
+  completeTaskDoc,
+  createMemory,
+  createSkillDoc,
+  createTaskDoc,
+  deleteMessageDoc,
+  ensureUserAnchor,
+  loadMemories,
+  loadMessages,
+  loadSkills,
+  loadSoulConfig,
+  loadTasks,
+  removeMemory,
+  removeSkillDoc,
+  removeTaskDoc,
+  saveMessageDoc,
+  saveSoulConfig,
+  signInWithGoogle,
+  signOutUser,
+  testFirestoreConnection,
+  toggleSkillDoc,
+} from './lib/firebase';
+import { float32ToPcm16Base64, PcmAudioPlayer } from './lib/liveAudio';
+import { SoulCoreViewport } from './components/SoulCoreViewport';
+import { ChatPanel } from './components/ChatPanel';
+import { SoulMemoryPanel } from './components/SoulMemoryPanel';
+import { SkillForgePanel } from './components/SkillForgePanel';
+import { DiagnosticsPanel } from './components/DiagnosticsPanel';
+import {
+  ChatMessage,
+  DEFAULT_SKILLS,
+  DEFAULT_SOUL,
+  DiagnosticSnapshot,
+  ExecutionStep,
+  ForgedSkill,
+  GroundingSource,
+  MemoryCategory,
+  MemoryEntry,
+  PipelineRun,
+  PresenceState,
+  RobotActionCommand,
+  RobotCommandRequest,
+  SkillPermissionKey,
+  SoulConfig,
+  TaskItem,
+  TaskPriority,
+  VoiceName,
+  WorkspaceTimer,
+} from './types/jarvis';
+
+type ActiveTab = 'companion' | 'soul' | 'skills' | 'diagnostics';
+
+const LS_KEYS = {
+  soul: 'jarvis_soul_v1_config',
+  memories: 'jarvis_soul_v1_memories',
+  skills: 'jarvis_soul_v1_skills',
+  tasks: 'jarvis_soul_v1_tasks',
+  messages: 'jarvis_soul_v1_messages',
+};
+
+function makeId(prefix: string): string {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function readLocal<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<ActiveTab>('companion');
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [firestoreConnected, setFirestoreConnected] = useState(false);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
+  const [soul, setSoul] = useState<SoulConfig>(() => readLocal(LS_KEYS.soul, DEFAULT_SOUL));
+  const [memories, setMemories] = useState<MemoryEntry[]>(() => readLocal(LS_KEYS.memories, []));
+  const [skills, setSkills] = useState<ForgedSkill[]>(() => readLocal(LS_KEYS.skills, DEFAULT_SKILLS));
+  const [tasks, setTasks] = useState<TaskItem[]>(() => readLocal(LS_KEYS.tasks, []));
+  const [messages, setMessages] = useState<ChatMessage[]>(() => readLocal(LS_KEYS.messages, []));
+
+  const [presenceState, setPresenceState] = useState<PresenceState>('idle');
+  const [autoSpeak, setAutoSpeak] = useState(false);
+  const [liveConnected, setLiveConnected] = useState(false);
+  const [liveConnecting, setLiveConnecting] = useState(false);
+  const [liveTranscriptUser, setLiveTranscriptUser] = useState('');
+  const [liveTranscriptAssistant, setLiveTranscriptAssistant] = useState('');
+  const [visionMode, setVisionMode] = useState<'off' | 'screen' | 'camera'>('off');
+  const [diagnosticSnapshot, setDiagnosticSnapshot] = useState<DiagnosticSnapshot | null>(null);
+  const [workspaceTimer, setWorkspaceTimer] = useState<WorkspaceTimer | null>(null);
+  const [activePipelineRun, setActivePipelineRun] = useState<PipelineRun | null>(null);
+  const [pipelineRuns, setPipelineRuns] = useState<PipelineRun[]>([]);
+  const [robotCommands, setRobotCommands] = useState<RobotCommandRequest[]>([]);
+  const liveTurnStepsRef = useRef<ExecutionStep[]>([]);
+
+  const audioLevelRef = useRef<number>(0);
+  const playerRef = useRef<PcmAudioPlayer | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const inputAudioCtxRef = useRef<AudioContext | null>(null);
+  const processorRef = useRef<ScriptProcessorNode | null>(null);
+
+  const visionStreamRef = useRef<MediaStream | null>(null);
+  const visionVideoRef = useRef<HTMLVideoElement | null>(null);
+  const visionIntervalRef = useRef<number | null>(null);
+  const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const liveTranscriptUserRef = useRef('');
+  const liveTranscriptAssistantRef = useRef('');
+
+  // Keep refs fresh for callbacks
+  const userRef = useRef<User | null>(null);
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
+
+  const soulRef = useRef(soul);
+  useEffect(() => {
+    soulRef.current = soul;
+    if (!user) {
+      localStorage.setItem(LS_KEYS.soul, JSON.stringify(soul));
+    }
+  }, [soul, user]);
+
+  useEffect(() => {
+    if (!user) localStorage.setItem(LS_KEYS.memories, JSON.stringify(memories));
+  }, [memories, user]);
+
+  useEffect(() => {
+    if (!user) localStorage.setItem(LS_KEYS.skills, JSON.stringify(skills));
+  }, [skills, user]);
+
+  useEffect(() => {
+    if (!user) localStorage.setItem(LS_KEYS.tasks, JSON.stringify(tasks));
+  }, [tasks, user]);
+
+  useEffect(() => {
+    if (!user) localStorage.setItem(LS_KEYS.messages, JSON.stringify(messages));
+  }, [messages, user]);
+
+  useEffect(() => {
+    playerRef.current = new PcmAudioPlayer();
+    let raf = 0;
+    const meterLoop = () => {
+      const player = playerRef.current;
+      if (player) {
+        const outLvl = player.getOutputLevel();
+        if (outLvl > 0.01) {
+          audioLevelRef.current = outLvl;
+        } else {
+          audioLevelRef.current = Math.max(0, audioLevelRef.current * 0.85);
+        }
+      }
+      raf = requestAnimationFrame(meterLoop);
+    };
+    raf = requestAnimationFrame(meterLoop);
+
+    return () => {
+      cancelAnimationFrame(raf);
+      playerRef.current?.dispose();
+    };
+  }, []);
+
+  const collectDiagnostics = useCallback(async (): Promise<DiagnosticSnapshot> => {
+    let geminiReady = false;
+    try {
+      const res = await fetch('/api/health');
+      const data = await res.json();
+      geminiReady = Boolean(data.geminiConfigured);
+    } catch {
+      geminiReady = false;
+    }
+
+    let gpuRenderer = 'Unavailable';
+    let webglReady = false;
+    try {
+      const canvas = document.createElement('canvas');
+      const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+      if (gl) {
+        webglReady = true;
+        const ext = gl.getExtension('WEBGL_debug_renderer_info');
+        gpuRenderer = ext
+          ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL))
+          : String(gl.getParameter(gl.RENDERER));
+        gl.getExtension('WEBGL_lose_context')?.loseContext();
+      }
+    } catch {
+      webglReady = false;
+    }
+
+    let micPermission = 'prompt';
+    try {
+      if (navigator.permissions?.query) {
+        const status = await navigator.permissions.query({ name: 'microphone' as PermissionName });
+        micPermission = status.state;
+      }
+    } catch {
+      micPermission = 'unknown';
+    }
+
+    const navWithMem = navigator as Navigator & { deviceMemory?: number; gpu?: unknown };
+    const snap: DiagnosticSnapshot = {
+      timestamp: new Date().toISOString(),
+      browserOnline: navigator.onLine,
+      cpuCores: navigator.hardwareConcurrency || 1,
+      memoryGb: navWithMem.deviceMemory || null,
+      gpuRenderer,
+      webglReady,
+      webgpuSupported: Boolean(navWithMem.gpu),
+      audioContextReady: typeof AudioContext !== 'undefined',
+      micPermission,
+      screenShareSupported: Boolean(navigator.mediaDevices?.getDisplayMedia),
+      cameraSupported: Boolean(navigator.mediaDevices?.getUserMedia),
+      firestoreConnected,
+      geminiReady,
+      viewportSize: `${window.innerWidth} x ${window.innerHeight}`,
+    };
+    setDiagnosticSnapshot(snap);
+    return snap;
+  }, [firestoreConnected]);
+
+  const refreshPipelineRuns = useCallback(async () => {
+    try {
+      const res = await fetch('/api/skills/pipeline');
+      if (!res.ok) return;
+      const data = (await res.json()) as { runs?: PipelineRun[] };
+      if (Array.isArray(data.runs)) {
+        setPipelineRuns(data.runs);
+      }
+    } catch {
+      // ignore transient network error
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshPipelineRuns();
+  }, [refreshPipelineRuns]);
+
+  useEffect(() => {
+    if (activeTab === 'skills') {
+      void refreshPipelineRuns();
+    }
+  }, [activeTab, refreshPipelineRuns]);
+
+  useEffect(() => {
+    void testFirestoreConnection().then((ok) => {
+      setFirestoreConnected(ok);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === 'diagnostics') {
+      void collectDiagnostics();
+    }
+  }, [activeTab, collectDiagnostics]);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+      if (!nextUser) return;
+
+      try {
+        await ensureUserAnchor(nextUser);
+        const [remoteSoul, remoteMems, remoteSkills, remoteTasks, remoteMsgs] = await Promise.all([
+          loadSoulConfig(nextUser.uid),
+          loadMemories(nextUser.uid),
+          loadSkills(nextUser.uid),
+          loadTasks(nextUser.uid),
+          loadMessages(nextUser.uid),
+        ]);
+
+        if (remoteSoul) {
+          setSoul(remoteSoul);
+        } else {
+          await saveSoulConfig(nextUser.uid, DEFAULT_SOUL);
+          setSoul(DEFAULT_SOUL);
+        }
+
+        if (remoteSkills.length > 0) {
+          setSkills(remoteSkills);
+        } else {
+          await Promise.all(DEFAULT_SKILLS.map((sk) => createSkillDoc(nextUser.uid, sk)));
+          setSkills(DEFAULT_SKILLS);
+        }
+
+        setMemories(remoteMems);
+        setTasks(remoteTasks);
+        setMessages(remoteMsgs);
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : 'Failed to synchronize workspace.');
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  const addMemoryHandler = useCallback(
+    async (fact: string, category: MemoryCategory, source: 'user' | 'jarvis' = 'user') => {
+      const id = makeId('mem');
+      const entry: MemoryEntry = {
+        id,
+        fact,
+        category,
+        source,
+        createdAt: new Date().toISOString(),
+      };
+      setMemories((prev) => [entry, ...prev]);
+      if (userRef.current) {
+        await createMemory(userRef.current.uid, id, fact, category, source);
+      }
+    },
+    [],
+  );
+
+  const createTaskHandler = useCallback(async (title: string, priority: TaskPriority) => {
+    const id = makeId('task');
+    const now = new Date().toISOString();
+    const item: TaskItem = {
+      id,
+      title,
+      status: 'open',
+      priority,
+      createdAt: now,
+      updatedAt: now,
+    };
+    setTasks((prev) => [item, ...prev]);
+    if (userRef.current) {
+      await createTaskDoc(userRef.current.uid, id, title, priority);
+    }
+  }, []);
+
+  const createSkillHandler = useCallback(
+    async (
+      name: string,
+      description: string,
+      instruction: string,
+      extra?: Partial<Pick<ForgedSkill, 'kind' | 'code' | 'parametersJson' | 'testReport'>>,
+    ) => {
+      const now = new Date().toISOString();
+      const skill: ForgedSkill = {
+        id: makeId('skill'),
+        name,
+        description,
+        instruction,
+        kind: extra?.kind || 'directive',
+        code: extra?.code,
+        parametersJson: extra?.parametersJson,
+        testReport: extra?.testReport,
+        enabled: true,
+        createdAt: now,
+        updatedAt: now,
+      };
+      setSkills((prev) => [...prev, skill]);
+      if (userRef.current) {
+        await createSkillDoc(userRef.current.uid, skill);
+      }
+      return skill;
+    },
+    [],
+  );
+
+  const buildSoulPayload = useCallback(
+    () => ({
+      name: soulRef.current.name,
+      archetype: soulRef.current.archetype,
+      autonomyLevel: soulRef.current.autonomyLevel,
+      soulMarkdown: soulRef.current.soulMarkdown,
+      memories: memories.slice(0, 20).map((m) => ({ fact: m.fact, category: m.category })),
+      skills: skills.map((s) => ({
+        name: s.name,
+        description: s.description,
+        instruction: s.instruction,
+        kind: s.kind || 'directive',
+        code: s.code,
+        parametersJson: s.parametersJson,
+        enabled: s.enabled,
+      })),
+      tasks: tasks.slice(0, 15).map((t) => ({
+        title: t.title,
+        status: t.status,
+        priority: t.priority,
+      })),
+    }),
+    [memories, skills, tasks],
+  );
+
+  const startPipelineHandler = useCallback(
+    async (goal: string): Promise<PipelineRun> => {
+      setPresenceState('thinking');
+      try {
+        const res = await fetch('/api/skills/pipeline/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ goal, soulContext: buildSoulPayload() }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to start skill engineering pipeline.');
+        }
+        const run = data.run as PipelineRun;
+        setActivePipelineRun(run);
+        void refreshPipelineRuns();
+        return run;
+      } finally {
+        setPresenceState('idle');
+      }
+    },
+    [buildSoulPayload, refreshPipelineRuns],
+  );
+
+  const inventPipelineHandler = useCallback(async (): Promise<PipelineRun> => {
+    setPresenceState('thinking');
+    try {
+      const res = await fetch('/api/skills/pipeline/invent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ soulContext: buildSoulPayload() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Autonomous skill invention failed.');
+      }
+      const run = data.run as PipelineRun;
+      setActivePipelineRun(run);
+      void refreshPipelineRuns();
+      return run;
+    } finally {
+      setPresenceState('idle');
+    }
+  }, [buildSoulPayload, refreshPipelineRuns]);
+
+  const savedPipelineIdsRef = useRef<Set<string>>(new Set());
+
+  const persistCompletedPipelineSkill = useCallback(
+    async (run: PipelineRun) => {
+      if (
+        run.status === 'completed' &&
+        run.finalSkill &&
+        !savedPipelineIdsRef.current.has(run.id)
+      ) {
+        savedPipelineIdsRef.current.add(run.id);
+        await createSkillHandler(
+          run.finalSkill.name,
+          run.finalSkill.description,
+          run.finalSkill.instruction,
+          {
+            kind: run.finalSkill.kind,
+            code: run.finalSkill.code,
+            parametersJson: run.finalSkill.parametersJson,
+            testReport: run.finalSkill.testReport,
+          },
+        );
+      }
+    },
+    [createSkillHandler],
+  );
+
+  useEffect(() => {
+    if (!activePipelineRun || activePipelineRun.status !== 'running') return;
+    setPresenceState('executing');
+    const id = window.setInterval(() => {
+      void (async () => {
+        try {
+          const res = await fetch(
+            `/api/skills/pipeline/${encodeURIComponent(activePipelineRun.id)}`,
+          );
+          if (!res.ok) return;
+          const data = (await res.json()) as { run?: PipelineRun };
+          if (!data.run) return;
+          setActivePipelineRun(data.run);
+          setPipelineRuns((prev) =>
+            prev.some((r) => r.id === data.run?.id)
+              ? prev.map((r) => (r.id === data.run?.id ? data.run! : r))
+              : [data.run!, ...prev],
+          );
+          if (data.run.status !== 'running') {
+            setPresenceState('idle');
+            await persistCompletedPipelineSkill(data.run);
+            void refreshPipelineRuns();
+          }
+        } catch {
+          // ignore transient poll error
+        }
+      })();
+    }, 1200);
+    return () => window.clearInterval(id);
+  }, [
+    activePipelineRun?.id,
+    activePipelineRun?.status,
+    persistCompletedPipelineSkill,
+    refreshPipelineRuns,
+  ]);
+
+  const approvePipelineHandler = useCallback(
+    async (
+      runId: string,
+      decision: {
+        approvedDependencies: string[];
+        rejectedDependencies: string[];
+        restrictedPermissions: SkillPermissionKey[];
+      },
+    ): Promise<PipelineRun> => {
+      setPresenceState('executing');
+      const res = await fetch(`/api/skills/pipeline/${encodeURIComponent(runId)}/approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(decision),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setPresenceState('idle');
+        throw new Error(data.error || 'Pipeline execution failed.');
+      }
+      const run = data.run as PipelineRun;
+      setActivePipelineRun(run);
+      void refreshPipelineRuns();
+      if (run.status !== 'running') {
+        setPresenceState('idle');
+        await persistCompletedPipelineSkill(run);
+      }
+      return run;
+    },
+    [persistCompletedPipelineSkill, refreshPipelineRuns],
+  );
+
+  const revisePipelineHandler = useCallback(
+    async (
+      runId: string,
+      feedback: {
+        modificationNotes?: string;
+        rejectedDependencies?: string[];
+        restrictedPermissions?: SkillPermissionKey[];
+      },
+    ): Promise<PipelineRun> => {
+      setPresenceState('thinking');
+      try {
+        const res = await fetch(`/api/skills/pipeline/${encodeURIComponent(runId)}/revise`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(feedback),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Plan revision failed.');
+        }
+        const run = data.run as PipelineRun;
+        setActivePipelineRun(run);
+        void refreshPipelineRuns();
+        return run;
+      } finally {
+        setPresenceState('idle');
+      }
+    },
+    [refreshPipelineRuns],
+  );
+
+  const rejectPipelineHandler = useCallback(
+    async (runId: string, reason?: string): Promise<PipelineRun> => {
+      const res = await fetch(`/api/skills/pipeline/${encodeURIComponent(runId)}/reject`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Plan rejection failed.');
+      }
+      const run = data.run as PipelineRun;
+      setActivePipelineRun(run);
+      void refreshPipelineRuns();
+      return run;
+    },
+    [refreshPipelineRuns],
+  );
+
+  useEffect(() => {
+    if (!workspaceTimer?.running) return;
+    const id = window.setInterval(() => {
+      setWorkspaceTimer((prev) => {
+        if (!prev || !prev.running) return prev;
+        if (prev.remainingSeconds <= 1) {
+          return { ...prev, remainingSeconds: 0, running: false };
+        }
+        return { ...prev, remainingSeconds: prev.remainingSeconds - 1 };
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [workspaceTimer?.running]);
+
+  const appendMessage = useCallback(async (msg: ChatMessage) => {
+    setMessages((prev) => [...prev, msg]);
+    if (userRef.current) {
+      await saveMessageDoc(userRef.current.uid, msg);
+    }
+  }, []);
+
+  const speakText = useCallback(
+    async (text: string, voiceOverride?: VoiceName) => {
+      const clean = text.trim();
+      if (!clean) return;
+      try {
+        setPresenceState('speaking');
+        const res = await fetch('/api/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: clean,
+            voiceName: voiceOverride || soulRef.current.voiceName,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Speech generation failed.');
+        }
+        await playerRef.current?.playWavBase64(data.audioBase64, () => {
+          setPresenceState((curr) => (curr === 'speaking' ? 'idle' : curr));
+        });
+      } catch (err) {
+        setPresenceState('idle');
+        setErrorBanner(err instanceof Error ? err.message : 'Unable to play speech.');
+      }
+    },
+    [],
+  );
+
+  const executeToolActions = useCallback(
+    async (actions: Array<{ type: string; args: Record<string, unknown> }>): Promise<string[]> => {
+      const labels: string[] = [];
+      for (const act of actions) {
+        if (act.type === 'remember_fact') {
+          const fact = String(act.args.fact || '').trim();
+          const catRaw = String(act.args.category || 'other');
+          const allowedCats: MemoryCategory[] = [
+            'preference',
+            'context',
+            'project',
+            'identity',
+            'other',
+          ];
+          const category = allowedCats.includes(catRaw as MemoryCategory)
+            ? (catRaw as MemoryCategory)
+            : 'other';
+          if (fact) {
+            await addMemoryHandler(fact, category, 'jarvis');
+            labels.push(`Saved memory: "${fact.slice(0, 48)}"`);
+          }
+        } else if (act.type === 'create_task') {
+          const title = String(act.args.title || '').trim();
+          const priRaw = String(act.args.priority || 'normal');
+          const priority: TaskPriority =
+            priRaw === 'low' || priRaw === 'high' ? priRaw : 'normal';
+          if (title) {
+            await createTaskHandler(title, priority);
+            labels.push(`Queued task: "${title.slice(0, 48)}"`);
+          }
+        } else if (act.type === 'forge_skill') {
+          const name = String(act.args.name || '').trim();
+          const description = String(act.args.description || name).trim();
+          const instruction = String(act.args.instruction || '').trim();
+          if (name && instruction) {
+            await createSkillHandler(name, description, instruction);
+            labels.push(`Forged skill: "${name}"`);
+          }
+        } else if (act.type === 'skill_pipeline_proposal') {
+          const proposedRun = act.args.run as PipelineRun | undefined;
+          if (proposedRun) {
+            setActivePipelineRun(proposedRun);
+            setPipelineRuns((prev) => [
+              proposedRun,
+              ...prev.filter((r) => r.id !== proposedRun.id),
+            ]);
+            labels.push(
+              `Stage 5 Approval Gate: "${proposedRun.plan?.skillName || 'New Skill'}" waiting for permission`,
+            );
+          }
+        } else if (act.type === 'auto_forge_skill') {
+          const forged = act.args.skill as
+            | {
+                name: string;
+                description: string;
+                instruction: string;
+                kind: 'executable';
+                code: string;
+                parametersJson: string;
+                testReport: string;
+              }
+            | undefined;
+          if (forged?.name && forged?.code) {
+            await createSkillHandler(forged.name, forged.description, forged.instruction, {
+              kind: forged.kind,
+              code: forged.code,
+              parametersJson: forged.parametersJson,
+              testReport: forged.testReport,
+            });
+            labels.push(`Auto-forged "${forged.name}" (${forged.testReport})`);
+          }
+        } else if (act.type === 'executed_forged_skill') {
+          const name = String(act.args.name || 'Tool');
+          const ok = Boolean(act.args.ok);
+          const ms = Number(act.args.durationMs || 0);
+          labels.push(`${ok ? 'Ran' : 'Error in'} "${name}" (${ms}ms)`);
+        } else if (act.type === 'manage_timer') {
+          const action = String(act.args.action || 'start');
+          const secs = Math.max(5, Math.min(86400, Number(act.args.seconds || 300)));
+          const label = String(act.args.label || 'Focus Timer').slice(0, 48);
+          if (action === 'clear') {
+            setWorkspaceTimer(null);
+            labels.push('Cleared workspace timer');
+          } else if (action === 'pause') {
+            setWorkspaceTimer((prev) => (prev ? { ...prev, running: false } : prev));
+            labels.push('Paused timer');
+          } else if (action === 'resume') {
+            setWorkspaceTimer((prev) => (prev ? { ...prev, running: true } : prev));
+            labels.push('Resumed timer');
+          } else if (action === 'reset') {
+            setWorkspaceTimer((prev) =>
+              prev ? { ...prev, remainingSeconds: prev.totalSeconds, running: false } : prev,
+            );
+            labels.push('Reset timer');
+          } else {
+            setWorkspaceTimer({
+              id: makeId('timer'),
+              label,
+              totalSeconds: secs,
+              remainingSeconds: secs,
+              running: true,
+            });
+            labels.push(`Started timer "${label}" (${secs}s)`);
+          }
+        } else if (act.type === 'run_diagnostic') {
+          await collectDiagnostics();
+          labels.push('Ran live subsystem diagnostic');
+        } else if (act.type === 'control_robot') {
+          const allowedCmds = new Set<RobotActionCommand>([
+            'walk_forward',
+            'walk_backward',
+            'strafe_left',
+            'strafe_right',
+            'turn_left',
+            'turn_right',
+            'run_forward',
+            'stop',
+            'come_closer',
+            'wave',
+            'sit',
+            'stand',
+            'kneel',
+            'point',
+            'look_at_user',
+            'look_around',
+          ]);
+          const cmdRaw = String(act.args.command || '').trim() as RobotActionCommand;
+          if (allowedCmds.has(cmdRaw)) {
+            const dur =
+              typeof act.args.durationSec === 'number' && act.args.durationSec > 0
+                ? Math.min(act.args.durationSec, 8)
+                : undefined;
+            setRobotCommands((prev) => [
+              ...prev.slice(-24),
+              {
+                id: makeId('rcmd'),
+                command: cmdRaw,
+                durationSec: dur,
+              },
+            ]);
+            labels.push(`Robot action: ${cmdRaw.replace(/_/g, ' ')}`);
+          }
+        }
+      }
+      return labels;
+    },
+    [addMemoryHandler, collectDiagnostics, createSkillHandler, createTaskHandler],
+  );
+
+  const handleSendMessage = async (
+    text: string,
+    attachment?: { base64: string; mimeType: string; preview: string } | null,
+  ) => {
+    setErrorBanner(null);
+    const userMsg: ChatMessage = {
+      id: makeId('msg'),
+      role: 'user',
+      content: text,
+      imagePreview: attachment?.preview,
+      createdAt: new Date().toISOString(),
+    };
+    await appendMessage(userMsg);
+    setPresenceState('thinking');
+
+    try {
+      const historyPayload = messages.slice(-12).map((m) => ({
+        role: m.role,
+        content: m.content,
+      }));
+
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: text,
+          history: historyPayload,
+          imageBase64: attachment?.base64,
+          imageMimeType: attachment?.mimeType,
+          soulContext: {
+            name: soul.name,
+            archetype: soul.archetype,
+            autonomyLevel: soul.autonomyLevel,
+            soulMarkdown: soul.soulMarkdown,
+            memories: memories.slice(0, 25).map((m) => ({ fact: m.fact, category: m.category })),
+            skills: skills.map((s) => ({
+              name: s.name,
+              description: s.description,
+              instruction: s.instruction,
+              kind: s.kind || 'directive',
+              code: s.code,
+              parametersJson: s.parametersJson,
+              enabled: s.enabled,
+            })),
+            tasks: tasks.slice(0, 20).map((t) => ({
+              title: t.title,
+              status: t.status,
+              priority: t.priority,
+            })),
+          },
+        }),
+      });
+
+      const data = (await res.json()) as {
+        text?: string;
+        toolActions?: Array<{ type: string; args: Record<string, unknown> }>;
+        steps?: ExecutionStep[];
+        sources?: GroundingSource[];
+        error?: string;
+      };
+
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to get response from Jarvis-Soul.');
+      }
+
+      let toolSummary: string | undefined;
+      if (data.toolActions && data.toolActions.length > 0) {
+        setPresenceState('executing');
+        const executed = await executeToolActions(data.toolActions);
+        if (executed.length > 0) {
+          toolSummary = executed.join(' · ');
+        }
+      }
+
+      const pipelineRunId = data.steps?.find((s) => s.pipelineRunId)?.pipelineRunId;
+      const replyText = data.text || 'Done.';
+      const assistantMsg: ChatMessage = {
+        id: makeId('msg'),
+        role: 'assistant',
+        content: replyText,
+        toolSummary,
+        steps: data.steps,
+        pipelineRunId,
+        sources: data.sources,
+        createdAt: new Date().toISOString(),
+      };
+      await appendMessage(assistantMsg);
+
+      if (autoSpeak) {
+        await speakText(replyText);
+      } else {
+        setPresenceState('idle');
+      }
+    } catch (err) {
+      setPresenceState('idle');
+      setErrorBanner(err instanceof Error ? err.message : 'Request failed.');
+    }
+  };
+
+  // Vision Capture Helpers
+  const stopVision = useCallback(() => {
+    if (visionIntervalRef.current) {
+      window.clearInterval(visionIntervalRef.current);
+      visionIntervalRef.current = null;
+    }
+    visionStreamRef.current?.getTracks().forEach((t) => t.stop());
+    visionStreamRef.current = null;
+    if (visionVideoRef.current) {
+      visionVideoRef.current.srcObject = null;
+    }
+    setVisionMode('off');
+  }, []);
+
+  const captureVisionFrame = useCallback((): {
+    base64: string;
+    mimeType: string;
+    preview: string;
+  } | null => {
+    const video = visionVideoRef.current;
+    if (!video || video.readyState < 2 || video.videoWidth === 0) return null;
+    if (!captureCanvasRef.current) {
+      captureCanvasRef.current = document.createElement('canvas');
+    }
+    const canvas = captureCanvasRef.current;
+    const maxW = 960;
+    const scale = Math.min(1, maxW / video.videoWidth);
+    canvas.width = Math.round(video.videoWidth * scale);
+    canvas.height = Math.round(video.videoHeight * scale);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx < 0) return null;
+    return {
+      base64: dataUrl.slice(commaIdx + 1),
+      mimeType: 'image/jpeg',
+      preview: dataUrl,
+    };
+  }, []);
+
+  const toggleVision = async (requested: 'screen' | 'camera') => {
+    setErrorBanner(null);
+    if (visionMode === requested) {
+      stopVision();
+      return;
+    }
+    stopVision();
+    try {
+      const stream =
+        requested === 'screen'
+          ? await navigator.mediaDevices.getDisplayMedia({ video: true })
+          : await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+
+      visionStreamRef.current = stream;
+      const track = stream.getVideoTracks()[0];
+      track.onended = () => stopVision();
+
+      setVisionMode(requested);
+
+      setTimeout(() => {
+        if (visionVideoRef.current) {
+          visionVideoRef.current.srcObject = stream;
+          void visionVideoRef.current.play();
+        }
+      }, 50);
+
+      // Stream max 1 FPS to Live API when connected
+      visionIntervalRef.current = window.setInterval(() => {
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+          const frame = captureVisionFrame();
+          if (frame) {
+            wsRef.current.send(JSON.stringify({ type: 'video', video: frame.base64 }));
+          }
+        }
+      }, 1000);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : `Unable to access ${requested} feed.`,
+      );
+      stopVision();
+    }
+  };
+
+  // Live Voice Session Helpers
+  const stopLiveSession = useCallback(() => {
+    if (processorRef.current) {
+      processorRef.current.disconnect();
+      processorRef.current.onaudioprocess = null;
+      processorRef.current = null;
+    }
+    if (inputAudioCtxRef.current && inputAudioCtxRef.current.state !== 'closed') {
+      void inputAudioCtxRef.current.close();
+      inputAudioCtxRef.current = null;
+    }
+    micStreamRef.current?.getTracks().forEach((t) => t.stop());
+    micStreamRef.current = null;
+
+    if (wsRef.current) {
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+    playerRef.current?.interrupt();
+    setLiveConnected(false);
+    setLiveConnecting(false);
+    setLiveTranscriptUser('');
+    setLiveTranscriptAssistant('');
+    liveTranscriptUserRef.current = '';
+    liveTranscriptAssistantRef.current = '';
+    setPresenceState('idle');
+  }, []);
+
+  const toggleLiveSession = async () => {
+    setErrorBanner(null);
+    if (liveConnected || liveConnecting) {
+      stopLiveSession();
+      return;
+    }
+
+    setLiveConnecting(true);
+    try {
+      playerRef.current?.ensureContext();
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+        },
+      });
+      micStreamRef.current = stream;
+
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${protocol}//${window.location.host}/api/live`);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            type: 'init',
+            voiceName: soulRef.current.voiceName,
+            soulContext: {
+              name: soulRef.current.name,
+              archetype: soulRef.current.archetype,
+              autonomyLevel: soulRef.current.autonomyLevel,
+              soulMarkdown: soulRef.current.soulMarkdown,
+              memories: memories.slice(0, 25).map((m) => ({ fact: m.fact, category: m.category })),
+              skills: skills.map((s) => ({
+                name: s.name,
+                description: s.description,
+                instruction: s.instruction,
+                kind: s.kind || 'directive',
+                code: s.code,
+                parametersJson: s.parametersJson,
+                enabled: s.enabled,
+              })),
+              tasks: tasks.slice(0, 20).map((t) => ({
+                title: t.title,
+                status: t.status,
+                priority: t.priority,
+              })),
+            },
+          }),
+        );
+      };
+
+      ws.onmessage = async (event) => {
+        const msg = JSON.parse(event.data) as {
+          type: string;
+          data?: string;
+          text?: string;
+          error?: string;
+          action?: { type: string; args: Record<string, unknown> };
+        };
+
+        if (msg.type === 'ready') {
+          setLiveConnecting(false);
+          setLiveConnected(true);
+          setPresenceState('listening');
+
+          const inputCtx = new AudioContext({ sampleRate: 16000 });
+          inputAudioCtxRef.current = inputCtx;
+          const source = inputCtx.createMediaStreamSource(stream);
+          const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+          processorRef.current = processor;
+
+          source.connect(processor);
+          processor.connect(inputCtx.destination);
+
+          processor.onaudioprocess = (e) => {
+            if (ws.readyState !== WebSocket.OPEN) return;
+            const channel = e.inputBuffer.getChannelData(0);
+            let sumSq = 0;
+            for (let i = 0; i < channel.length; i++) {
+              sumSq += channel[i] * channel[i];
+            }
+            const rms = Math.sqrt(sumSq / channel.length);
+            if (rms > audioLevelRef.current) {
+              audioLevelRef.current = Math.min(1, rms * 4.5);
+            }
+            const b64 = float32ToPcm16Base64(channel);
+            ws.send(JSON.stringify({ type: 'audio', audio: b64 }));
+          };
+        } else if (msg.type === 'audio' && msg.data) {
+          setPresenceState('speaking');
+          playerRef.current?.enqueuePcmChunk(msg.data);
+        } else if (msg.type === 'inputTranscript' && msg.text) {
+          liveTranscriptUserRef.current += msg.text;
+          setLiveTranscriptUser(liveTranscriptUserRef.current);
+        } else if (msg.type === 'outputTranscript' && msg.text) {
+          liveTranscriptAssistantRef.current += msg.text;
+          setLiveTranscriptAssistant(liveTranscriptAssistantRef.current);
+        } else if (msg.type === 'interrupted') {
+          playerRef.current?.interrupt();
+          setPresenceState('listening');
+        } else if (msg.type === 'turnComplete') {
+          const uText = liveTranscriptUserRef.current.trim();
+          const aText = liveTranscriptAssistantRef.current.trim();
+          const turnSteps = [...liveTurnStepsRef.current];
+          liveTranscriptUserRef.current = '';
+          liveTranscriptAssistantRef.current = '';
+          liveTurnStepsRef.current = [];
+          setLiveTranscriptUser('');
+          setLiveTranscriptAssistant('');
+          if (uText) {
+            await appendMessage({
+              id: makeId('msg'),
+              role: 'user',
+              content: uText,
+              createdAt: new Date().toISOString(),
+            });
+          }
+          if (aText) {
+            await appendMessage({
+              id: makeId('msg'),
+              role: 'assistant',
+              content: aText,
+              steps: turnSteps.length > 0 ? turnSteps : undefined,
+              pipelineRunId: turnSteps.find((s) => s.pipelineRunId)?.pipelineRunId,
+              createdAt: new Date().toISOString(),
+            });
+          }
+          setPresenceState('listening');
+        } else if (msg.type === 'toolAction' && msg.action) {
+          setPresenceState('executing');
+          const labels = await executeToolActions([msg.action]);
+          const proposedRun =
+            msg.action.type === 'skill_pipeline_proposal'
+              ? (msg.action.args.run as PipelineRun | undefined)
+              : undefined;
+          liveTurnStepsRef.current.push({
+            step: liveTurnStepsRef.current.length + 1,
+            kind: msg.action.type,
+            title: labels[0] || msg.action.type,
+            status: proposedRun ? 'awaiting_approval' : 'completed',
+            input: proposedRun ? { goal: proposedRun.goal } : msg.action.args,
+            pipelineRunId: proposedRun?.id,
+          });
+        } else if (msg.type === 'error') {
+          setErrorBanner(msg.error || 'Live voice session encountered an error.');
+          stopLiveSession();
+        } else if (msg.type === 'closed') {
+          stopLiveSession();
+        }
+      };
+
+      ws.onerror = () => {
+        setErrorBanner('Live voice WebSocket connection failed.');
+        stopLiveSession();
+      };
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to start Live Voice.');
+      stopLiveSession();
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      stopLiveSession();
+      stopVision();
+    };
+  }, [stopLiveSession, stopVision]);
+
+  const handleSaveSoul = async (next: SoulConfig) => {
+    setSoul(next);
+    if (user) {
+      await saveSoulConfig(user.uid, next);
+    }
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'contextUpdate',
+          soulContext: {
+            name: next.name,
+            archetype: next.archetype,
+            autonomyLevel: next.autonomyLevel,
+            soulMarkdown: next.soulMarkdown,
+            memories: memories.slice(0, 25).map((m) => ({ fact: m.fact, category: m.category })),
+            skills: skills.map((s) => ({
+              name: s.name,
+              description: s.description,
+              instruction: s.instruction,
+              kind: s.kind || 'directive',
+              code: s.code,
+              parametersJson: s.parametersJson,
+              enabled: s.enabled,
+            })),
+            tasks: tasks.slice(0, 20).map((t) => ({
+              title: t.title,
+              status: t.status,
+              priority: t.priority,
+            })),
+          },
+        }),
+      );
+    }
+  };
+
+  const handleClearHistory = async () => {
+    const prev = [...messages];
+    setMessages([]);
+    if (user) {
+      await Promise.all(prev.map((m) => deleteMessageDoc(user.uid, m.id)));
+    }
+  };
+
+  const handleAuthAction = async () => {
+    setErrorBanner(null);
+    try {
+      if (user) {
+        await signOutUser();
+      } else {
+        await signInWithGoogle();
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Authentication action failed.');
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#090C12] text-slate-100 flex flex-col">
+      {/* Strict 3-Zone Top Bar Contract */}
+      <header className="h-16 px-6 border-b border-white/10 flex items-center justify-between gap-8 shrink-0">
+        {/* Zone 1: Brand Wordmark */}
+        <button
+          onClick={() => setActiveTab('companion')}
+          className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          {soul.name || 'Jarvis-Soul'}
+        </button>
+
+        {/* Zone 2: 4 Clean Single-Line Nav Links */}
+        <nav className="flex items-center gap-6 overflow-x-auto">
+          {(
+            [
+              { id: 'companion', label: 'Companion' },
+              { id: 'soul', label: 'Soul & Memory' },
+              { id: 'skills', label: 'Skill Forge' },
+              { id: 'diagnostics', label: 'Diagnostics' },
+            ] as const
+          ).map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                onClick={() => setActiveTab(tab.id)}
+                className={`py-2 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  active
+                    ? 'text-white border-amber-500'
+                    : 'text-slate-400 border-transparent hover:text-slate-200'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Zone 3: 1 Primary Action */}
+        <div className="shrink-0">
+          <button
+            onClick={() => void handleAuthAction()}
+            disabled={!authReady}
+            className="px-4 py-2 text-xs font-medium bg-[#141B28] hover:bg-[#1C2638] text-slate-100 border border-white/15 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {user ? `Sign Out (${user.displayName?.split(' ')[0] || 'Synced'})` : 'Sign In to Sync'}
+          </button>
+        </div>
+      </header>
+
+      {/* Error Notice */}
+      {errorBanner && (
+        <div className="mx-6 mt-4 px-4 py-2.5 bg-rose-500/15 border border-rose-500/35 rounded-lg flex items-center justify-between gap-4 text-xs text-rose-200">
+          <span>{errorBanner}</span>
+          <button
+            onClick={() => setErrorBanner(null)}
+            className="text-rose-300 hover:text-white font-medium whitespace-nowrap cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Stage 5 Approval Gate Prompt when viewing another tab */}
+      {activeTab !== 'skills' &&
+        (activePipelineRun?.status === 'awaiting_plan_approval' ||
+          activePipelineRun?.status === 'awaiting_dependency_approval') && (
+          <div className="mx-6 mt-4 px-4 py-2.5 bg-amber-500/15 border border-amber-500/40 rounded-lg flex flex-wrap items-center justify-between gap-4 text-xs text-amber-200">
+            <span>
+              Approval Gate (Stage 5): Implementation plan ready for{' '}
+              <strong className="text-white">
+                {activePipelineRun.plan?.skillName || 'new skill'}
+              </strong>
+              . Nothing has been created or installed yet.
+            </span>
+            <button
+              onClick={() => setActiveTab('skills')}
+              className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold rounded-lg text-xs whitespace-nowrap cursor-pointer"
+            >
+              Review & Approve Plan
+            </button>
+          </div>
+        )}
+
+      {/* Main Content */}
+      <main className="flex-1 w-full max-w-[1440px] mx-auto p-6">
+        {activeTab === 'companion' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 h-[calc(100vh-7.5rem)] min-h-[560px]">
+            {/* Left/Center Stage: 3D Jarvis-Soul Embodied Presence */}
+            <div className="lg:col-span-7 relative h-full min-h-[420px]">
+              <SoulCoreViewport
+                presenceState={presenceState}
+                audioLevelRef={audioLevelRef}
+                liveConnected={liveConnected}
+                liveConnecting={liveConnecting}
+                visionMode={visionMode}
+                autoSpeak={autoSpeak}
+                onToggleLive={() => void toggleLiveSession()}
+                onToggleVision={(mode) => void toggleVision(mode)}
+                onToggleAutoSpeak={() => setAutoSpeak((v) => !v)}
+                soulName={soul.name || 'Jarvis-Soul'}
+                voiceName={soul.voiceName}
+                robotCommands={robotCommands}
+              />
+
+              {/* Live Workspace Timer (controlled via chat, voice, or direct clicks) */}
+              {workspaceTimer && (
+                <div className="absolute top-16 left-4 z-10 bg-[#10151F]/95 border border-white/12 rounded-xl px-3.5 py-2.5 space-y-1.5 min-w-[190px]">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-xs font-medium text-slate-200 truncate">
+                      {workspaceTimer.label}
+                    </span>
+                    <button
+                      onClick={() => setWorkspaceTimer(null)}
+                      className="text-[11px] text-slate-500 hover:text-slate-200 cursor-pointer"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <div className="text-xl font-mono tabular-nums font-semibold text-amber-400">
+                    {String(Math.floor(workspaceTimer.remainingSeconds / 60)).padStart(2, '0')}:
+                    {String(workspaceTimer.remainingSeconds % 60).padStart(2, '0')}
+                  </div>
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <button
+                      onClick={() =>
+                        setWorkspaceTimer((prev) =>
+                          prev ? { ...prev, running: !prev.running } : prev,
+                        )
+                      }
+                      className="text-slate-300 hover:text-white cursor-pointer"
+                    >
+                      {workspaceTimer.running ? 'Pause' : 'Resume'}
+                    </button>
+                    <span className="text-slate-600" aria-hidden="true">·</span>
+                    <button
+                      onClick={() =>
+                        setWorkspaceTimer((prev) =>
+                          prev
+                            ? { ...prev, remainingSeconds: prev.totalSeconds, running: false }
+                            : prev,
+                        )
+                      }
+                      className="text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Subtle Picture-in-Picture preview when Screen or Camera Vision is active */}
+              {visionMode !== 'off' && (
+                <div className="absolute top-4 right-4 z-10 w-44 rounded-lg overflow-hidden border border-white/15 bg-[#090C12] shadow-lg">
+                  <video
+                    ref={visionVideoRef}
+                    muted
+                    playsInline
+                    className="w-full aspect-video object-cover"
+                  />
+                  <div className="px-2.5 py-1 text-[10px] font-mono text-emerald-400 bg-[#0E131D] border-t border-white/10">
+                    {visionMode === 'screen' ? 'Screen Vision Active' : 'Camera Vision Active'}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Right Stage: Dialogue & Tool Stream */}
+            <div className="lg:col-span-5 h-full min-h-[420px]">
+              <ChatPanel
+                messages={messages}
+                presenceState={presenceState}
+                liveTranscriptUser={liveTranscriptUser}
+                liveTranscriptAssistant={liveTranscriptAssistant}
+                visionActive={visionMode !== 'off'}
+                onCaptureVisionFrame={captureVisionFrame}
+                onSendMessage={handleSendMessage}
+                onSpeakText={(t) => speakText(t)}
+                onClearHistory={() => void handleClearHistory()}
+                onInspectPipelineRun={(runId) => {
+                  if (runId) {
+                    const match = pipelineRuns.find((r) => r.id === runId);
+                    if (match) setActivePipelineRun(match);
+                  }
+                  setActiveTab('skills');
+                }}
+                soulName={soul.name || 'Jarvis-Soul'}
+              />
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'soul' && (
+          <SoulMemoryPanel
+            soul={soul}
+            memories={memories}
+            onSaveSoul={handleSaveSoul}
+            onAddMemory={(fact, cat) => addMemoryHandler(fact, cat, 'user')}
+            onDeleteMemory={async (id) => {
+              setMemories((prev) => prev.filter((m) => m.id !== id));
+              if (user) await removeMemory(user.uid, id);
+            }}
+            onPreviewVoice={(v) =>
+              speakText(`Jarvis-Soul audio calibration online. Voice profile ${v} ready.`, v)
+            }
+          />
+        )}
+
+        {activeTab === 'skills' && (
+          <SkillForgePanel
+            skills={skills}
+            tasks={tasks}
+            activePipelineRun={activePipelineRun}
+            pipelineRuns={pipelineRuns}
+            onSelectPipelineRun={(run) => setActivePipelineRun(run)}
+            onRefreshPipelineRuns={refreshPipelineRuns}
+            onStartPipeline={startPipelineHandler}
+            onInventPipeline={inventPipelineHandler}
+            onApprovePipeline={approvePipelineHandler}
+            onRevisePipeline={revisePipelineHandler}
+            onRejectPipeline={rejectPipelineHandler}
+            onClearPipelineRun={() => setActivePipelineRun(null)}
+            onCreateSkill={(name, description, instruction) =>
+              createSkillHandler(name, description, instruction).then(() => undefined)
+            }
+            onToggleSkill={async (id, enabled) => {
+              setSkills((prev) =>
+                prev.map((s) =>
+                  s.id === id ? { ...s, enabled, updatedAt: new Date().toISOString() } : s,
+                ),
+              );
+              if (user) await toggleSkillDoc(user.uid, id, enabled);
+            }}
+            onDeleteSkill={async (id) => {
+              setSkills((prev) => prev.filter((s) => s.id !== id));
+              if (user) await removeSkillDoc(user.uid, id);
+            }}
+            onCreateTask={createTaskHandler}
+            onCompleteTask={async (id) => {
+              setTasks((prev) =>
+                prev.map((t) =>
+                  t.id === id
+                    ? { ...t, status: 'completed', updatedAt: new Date().toISOString() }
+                    : t,
+                ),
+              );
+              if (user) await completeTaskDoc(user.uid, id);
+            }}
+            onDeleteTask={async (id) => {
+              setTasks((prev) => prev.filter((t) => t.id !== id));
+              if (user) await removeTaskDoc(user.uid, id);
+            }}
+          />
+        )}
+
+        {activeTab === 'diagnostics' && (
+          <DiagnosticsPanel
+            snapshot={diagnosticSnapshot}
+            onRefreshSnapshot={collectDiagnostics}
+          />
+        )}
+      </main>
+    </div>
+  );
+}

@@ -1,0 +1,237 @@
+[
+  {
+    "id": "app_notepad",
+    "displayName": "Notepad",
+    "searchName": "Notepad",
+    "aliases": [
+      "notepad",
+      "notepad.exe",
+      "text editor",
+      "notes"
+    ],
+    "category": "productivity",
+    "processHints": [
+      "notepad"
+    ],
+    "windowTitleHints": [
+      "notepad",
+      "untitled"
+    ],
+    "installed": true,
+    "launchCount": 0
+  },
+  {
+    "id": "app_calculator",
+    "displayName": "Calculator",
+    "searchName": "Calculator",
+    "aliases": [
+      "calculator",
+      "calc",
+      "calc.exe"
+    ],
+    "category": "utilities",
+    "processHints": [
+      "calculatorapp",
+      "applicationframehost",
+      "calc"
+    ],
+    "windowTitleHints": [
+      "calculator"
+    ],
+    "installed": true,
+    "launchCount": 10,
+    "lastSuccessAt": "2026-12-13T10:19:10.125Z",
+    "lastLaunchDurationMs": 159,
+    "lastObservedResult": "Verified \"Calculator\" (CalculatorApp) via foreground_change"
+  },
+  {
+    "id": "app_explorer",
+    "displayName": "File Explorer",
+    "searchName": "File Explorer",
+    "aliases": [
+      "file explorer",
+      "explorer",
+      "explorer.exe",
+      "files",
+      "folders"
+    ],
+    "category": "system",
+    "processHints": [
+      "explorer"
+    ],
+    "windowTitleHints": [
+      "file explorer",
+      "home",
+      "this pc",
+      "quick access"
+    ],
+    "installed": true,
+    "launchCount": 0
+  },
+  {
+    "id": "app_chrome",
+    "displayName": "Google Chrome",
+    "searchName": "Google Chrome",
+    "aliases": [
+      "chrome",
+      "google chrome",
+      "chrome.exe",
+      "browser"
+    ],
+    "category": "browser",
+    "processHints": [
+      "chrome"
+    ],
+    "windowTitleHints": [
+      "google chrome",
+      "new tab",
+      "chrome"
+    ],
+    "launchCount": 0
+  },
+  {
+    "id": "app_edge",
+    "displayName": "Microsoft Edge",
+    "searchName": "Microsoft Edge",
+    "aliases": [
+      "edge",
+      "microsoft edge",
+      "msedge",
+      "msedge.exe"
+    ],
+    "category": "browser",
+    "processHints": [
+      "msedge"
+    ],
+    "windowTitleHints": [
+      "microsoft edge",
+      "edge"
+    ],
+    "installed": true,
+    "launchCount": 0
+  },
+  {
+    "id": "app_paint",
+    "displayName": "Paint",
+    "searchName": "Paint",
+    "aliases": [
+      "paint",
+      "mspaint",
+      "mspaint.exe"
+    ],
+    "category": "creative",
+    "processHints": [
+      "mspaint"
+    ],
+    "windowTitleHints": [
+      "paint"
+    ],
+    "installed": true,
+    "launchCount": 0
+  },
+  {
+    "id": "app_snipping",
+    "displayName": "Snipping Tool",
+    "searchName": "Snipping Tool",
+    "aliases": [
+      "snipping tool",
+      "snip",
+      "screenshot tool"
+    ],
+    "category": "utilities",
+    "processHints": [
+      "snippingtool",
+      "screenclippinghost"
+    ],
+    "windowTitleHints": [
+      "snipping tool"
+    ],
+    "installed": true,
+    "launchCount": 0
+  },
+  {
+    "id": "app_terminal",
+    "displayName": "Terminal",
+    "searchName": "Terminal",
+    "aliases": [
+      "terminal",
+      "windows terminal",
+      "wt",
+      "cmd",
+      "command prompt",
+      "powershell"
+    ],
+    "category": "developer",
+    "processHints": [
+      "windowsterminal",
+      "cmd",
+      "powershell",
+      "pwsh"
+    ],
+    "windowTitleHints": [
+      "terminal",
+      "command prompt",
+      "powershell"
+    ],
+    "installed": true,
+    "launchCount": 0
+  },
+  {
+    "id": "app_task_manager",
+    "displayName": "Task Manager",
+    "searchName": "Task Manager",
+    "aliases": [
+      "task manager",
+      "taskmgr",
+      "taskmgr.exe"
+    ],
+    "category": "system",
+    "processHints": [
+      "taskmgr"
+    ],
+    "windowTitleHints": [
+      "task manager"
+    ],
+    "installed": true,
+    "launchCount": 0
+  },
+  {
+    "id": "app_settings",
+    "displayName": "Settings",
+    "searchName": "Settings",
+    "aliases": [
+      "settings",
+      "windows settings",
+      "system settings"
+    ],
+    "category": "system",
+    "processHints": [
+      "systemsettings",
+      "applicationframehost"
+    ],
+    "windowTitleHints": [
+      "settings"
+    ],
+    "installed": true,
+    "launchCount": 0
+  },
+  {
+    "id": "app_vscode",
+    "displayName": "Visual Studio Code",
+    "searchName": "Visual Studio Code",
+    "aliases": [
+      "vs code",
+      "vscode",
+      "visual studio code",
+      "code"
+    ],
+    "category": "developer",
+    "processHints": [
+      "code"
+    ],
+    "windowTitleHints": [
+      "visual studio code"
+    ],
+    "launchCount": 0
+  }
+]

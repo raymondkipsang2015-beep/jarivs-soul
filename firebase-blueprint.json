@@ -227,6 +227,65 @@
         }
       },
       "required": ["ownerId", "role", "content", "createdAt"]
+    },
+    "DesktopTask": {
+      "title": "Desktop Task",
+      "description": "Sanitized autonomous desktop agent task record without raw screenshots or secrets.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "goal": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["running", "awaiting_approval", "paused", "completed", "failed", "aborted"]
+        },
+        "phase": {
+          "type": "string",
+          "enum": ["idle", "observe", "understand", "plan", "await_approval", "act", "verify", "recover", "completed", "paused", "aborted", "failed"]
+        },
+        "activeApp": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "activeWindowTitle": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "stepsSummary": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "recoverySummary": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "outcomeSummary": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "error": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "goal", "status", "phase", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -253,6 +312,10 @@
     "/users/{userId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessage" },
       "description": "User conversation history."
+    },
+    "/users/{userId}/desktopTasks/{desktopTaskId}": {
+      "schema": { "$ref": "#/entities/DesktopTask" },
+      "description": "Sanitized desktop agent workflow history."
     }
   }
 }

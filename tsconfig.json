@@ -29,6 +29,7 @@
     "skills-staging",
     "skills-active",
     "sandbox-runs",
-    "skills-workspace"
+    "skills-workspace",
+    ".backups"
   ]
 }

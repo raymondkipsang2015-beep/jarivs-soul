@@ -1,10 +1,13 @@
 import React, { useState } from 'react';
 import { Plus, Search, Trash2, Volume2, Check } from 'lucide-react';
+import { OrbSettingsSection } from './OrbSettingsSection';
 import {
   ARCHETYPE_PRESETS,
   AutonomyLevel,
   MemoryCategory,
   MemoryEntry,
+  OrbSettings,
+  OrbStateSnapshot,
   SoulArchetype,
   SoulConfig,
   VoiceName,
@@ -13,10 +16,16 @@ import {
 interface SoulMemoryPanelProps {
   soul: SoulConfig;
   memories: MemoryEntry[];
+  orbState: OrbStateSnapshot;
+  orbSettings: OrbSettings;
+  isElectron: boolean;
   onSaveSoul: (next: SoulConfig) => Promise<void>;
   onAddMemory: (fact: string, category: MemoryCategory) => Promise<void>;
   onDeleteMemory: (id: string) => Promise<void>;
   onPreviewVoice: (voice: VoiceName) => Promise<void>;
+  onUpdateOrbSettings: (patch: Partial<OrbSettings>) => Promise<void>;
+  onResetOrbPosition: () => Promise<void>;
+  onAckOrbError: () => Promise<void>;
 }
 
 const VOICES: Array<{ id: VoiceName; desc: string }> = [
@@ -39,10 +48,16 @@ const CATEGORIES: Array<{ id: 'all' | MemoryCategory; label: string }> = [
 export const SoulMemoryPanel: React.FC<SoulMemoryPanelProps> = ({
   soul,
   memories,
+  orbState,
+  orbSettings,
+  isElectron,
   onSaveSoul,
   onAddMemory,
   onDeleteMemory,
   onPreviewVoice,
+  onUpdateOrbSettings,
+  onResetOrbPosition,
+  onAckOrbError,
 }) => {
   const [draft, setDraft] = useState<SoulConfig>(soul);
   const [saving, setSaving] = useState(false);
@@ -95,7 +110,8 @@ export const SoulMemoryPanel: React.FC<SoulMemoryPanelProps> = ({
   });
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
       {/* SOUL.md Personality Architecture */}
       <section className="lg:col-span-7 bg-[#0E131D] border border-white/10 rounded-xl p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
@@ -337,6 +353,16 @@ export const SoulMemoryPanel: React.FC<SoulMemoryPanelProps> = ({
           )}
         </div>
       </section>
+      </div>
+
+      <OrbSettingsSection
+        orbState={orbState}
+        settings={orbSettings}
+        isElectron={isElectron}
+        onUpdateSettings={onUpdateOrbSettings}
+        onResetPosition={onResetOrbPosition}
+        onAckError={onAckOrbError}
+      />
     </div>
   );
 };

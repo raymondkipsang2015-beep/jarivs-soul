@@ -1,0 +1,238 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function userAnchorExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.displayName is string
+        && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSoulConfig(data, userId) {
+      return data.keys().hasAll(['ownerId', 'name', 'archetype', 'voiceName', 'soulMarkdown', 'autonomyLevel', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'archetype', 'voiceName', 'soulMarkdown', 'autonomyLevel', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 64
+        && data.archetype in ['butler', 'tactical', 'scientist', 'custom']
+        && data.voiceName in ['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr']
+        && data.soulMarkdown is string && data.soulMarkdown.size() >= 1 && data.soulMarkdown.size() <= 8000
+        && data.autonomyLevel in ['advisory', 'collaborative', 'autonomous']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMemoryEntry(data, userId) {
+      return data.keys().hasAll(['ownerId', 'fact', 'category', 'source', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'fact', 'category', 'source', 'createdAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.fact is string && data.fact.size() >= 1 && data.fact.size() <= 1000
+        && data.category in ['preference', 'context', 'project', 'identity', 'other']
+        && data.source in ['user', 'jarvis']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidForgedSkill(data, userId) {
+      return data.keys().hasAll(['ownerId', 'name', 'description', 'instruction', 'enabled', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'description', 'instruction', 'kind', 'code', 'parametersJson', 'testReport', 'enabled', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 300
+        && data.instruction is string && data.instruction.size() >= 1 && data.instruction.size() <= 2000
+        && (!('kind' in data) || data.kind in ['directive', 'executable'])
+        && (!('code' in data) || (data.code is string && data.code.size() <= 8000))
+        && (!('parametersJson' in data) || (data.parametersJson is string && data.parametersJson.size() <= 3000))
+        && (!('testReport' in data) || (data.testReport is string && data.testReport.size() <= 1000))
+        && data.enabled is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTaskItem(data, userId) {
+      return data.keys().hasAll(['ownerId', 'title', 'status', 'priority', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'status', 'priority', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 240
+        && data.status in ['open', 'completed']
+        && data.priority in ['low', 'normal', 'high']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidChatMessage(data, userId) {
+      return data.keys().hasAll(['ownerId', 'role', 'content', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'role', 'content', 'toolSummary', 'createdAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.role in ['user', 'assistant']
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 16000
+        && (!('toolSummary' in data) || (data.toolSummary is string && data.toolSummary.size() <= 500))
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId) && existing().uid == request.auth.uid;
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+      allow delete: if false;
+
+      match /soul/{configId} {
+        allow get: if isOwner(userId) && isValidId(configId) && existing().ownerId == request.auth.uid && userAnchorExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(configId)
+          && isValidSoulConfig(incoming(), userId)
+          && userAnchorExists(userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(configId)
+          && isValidSoulConfig(incoming(), userId)
+          && userAnchorExists(userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'archetype', 'voiceName', 'soulMarkdown', 'autonomyLevel', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(configId) && existing().ownerId == request.auth.uid && userAnchorExists(userId);
+      }
+
+      match /memories/{memoryId} {
+        allow get: if isOwner(userId) && isValidId(memoryId) && existing().ownerId == request.auth.uid && userAnchorExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(memoryId)
+          && isValidMemoryEntry(incoming(), userId)
+          && userAnchorExists(userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(memoryId) && existing().ownerId == request.auth.uid && userAnchorExists(userId);
+      }
+
+      match /skills/{skillId} {
+        allow get: if isOwner(userId) && isValidId(skillId) && existing().ownerId == request.auth.uid && userAnchorExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(skillId)
+          && isValidForgedSkill(incoming(), userId)
+          && userAnchorExists(userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(skillId)
+          && isValidForgedSkill(incoming(), userId)
+          && userAnchorExists(userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'instruction', 'kind', 'code', 'parametersJson', 'testReport', 'enabled', 'updatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(skillId) && existing().ownerId == request.auth.uid && userAnchorExists(userId);
+      }
+
+      match /tasks/{taskId} {
+        allow get: if isOwner(userId) && isValidId(taskId) && existing().ownerId == request.auth.uid && userAnchorExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(taskId)
+          && isValidTaskItem(incoming(), userId)
+          && userAnchorExists(userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(taskId)
+          && isValidTaskItem(incoming(), userId)
+          && userAnchorExists(userId)
+          && existing().status != 'completed'
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'priority', 'status', 'updatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(taskId) && existing().ownerId == request.auth.uid && userAnchorExists(userId);
+      }
+
+      match /messages/{messageId} {
+        allow get: if isOwner(userId) && isValidId(messageId) && existing().ownerId == request.auth.uid && userAnchorExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(messageId)
+          && isValidChatMessage(incoming(), userId)
+          && userAnchorExists(userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(messageId) && existing().ownerId == request.auth.uid && userAnchorExists(userId);
+      }
+    }
+  }
+}

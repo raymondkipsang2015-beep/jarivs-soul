@@ -1,3 +1,5 @@
+export * from '../../shared/desktopTypes';
+export * from '../../shared/orbTypes';
 export type SoulArchetype = 'butler' | 'tactical' | 'scientist' | 'custom';
 export type VoiceName = 'Charon' | 'Fenrir' | 'Puck' | 'Kore' | 'Zephyr';
 export type AutonomyLevel = 'advisory' | 'collaborative' | 'autonomous';
@@ -240,12 +242,79 @@ export interface GroundingSource {
   title: string;
 }
 
+export interface ExecutionStep {
+  step: number;
+  kind: string;
+  title: string;
+  status: 'completed' | 'awaiting_approval' | 'error';
+  detail?: string;
+  input?: Record<string, unknown>;
+  output?: unknown;
+  durationMs?: number;
+  pipelineRunId?: string;
+}
+
+export type ProviderId =
+  | 'gemini'
+  | 'groq'
+  | 'nvidia'
+  | 'openrouter'
+  | 'huggingface'
+  | 'opper'
+  | 'openai';
+
+export interface ProviderFallbackAttempt {
+  provider: ProviderId;
+  model: string;
+  reason: string;
+  kind: 'quota' | 'rate_limit' | 'auth' | 'unavailable' | 'model_error' | 'fatal';
+}
+
+export interface ProviderMeta {
+  provider: ProviderId;
+  label: string;
+  model: string;
+  latencyMs: number;
+  fallbackFrom: ProviderFallbackAttempt[];
+}
+
+export interface ProviderRuntimeState {
+  id: ProviderId;
+  label: string;
+  configured: boolean;
+  status: 'ready' | 'cooldown' | 'unconfigured';
+  model: string;
+  cooldownUntil: number | null;
+  cooldownSecondsRemaining: number;
+  lastError?: string;
+  lastSuccessAt?: string;
+  totalCalls: number;
+  totalFailures: number;
+  lastLatencyMs?: number;
+}
+
+export interface ProviderRouterSnapshot {
+  order: ProviderId[];
+  anyConfigured: boolean;
+  lastUsed: {
+    provider: ProviderId;
+    label: string;
+    model: string;
+    at: string;
+    fallbackCount: number;
+  } | null;
+  providers: ProviderRuntimeState[];
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   toolSummary?: string;
+  steps?: ExecutionStep[];
+  pipelineRunId?: string;
   sources?: GroundingSource[];
+  providerMeta?: ProviderMeta;
   imagePreview?: string;
   createdAt: string;
 }

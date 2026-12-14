@@ -14,6 +14,9 @@ import {
   Clock,
   FolderGit2,
   Wrench,
+  ChevronDown,
+  ChevronRight,
+  RefreshCw,
 } from 'lucide-react';
 import {
   ForgedSkill,
@@ -27,6 +30,9 @@ interface SkillForgePanelProps {
   skills: ForgedSkill[];
   tasks: TaskItem[];
   activePipelineRun: PipelineRun | null;
+  pipelineRuns?: PipelineRun[];
+  onSelectPipelineRun?: (run: PipelineRun) => void;
+  onRefreshPipelineRuns?: () => Promise<void>;
   onStartPipeline: (goal: string) => Promise<PipelineRun>;
   onInventPipeline: () => Promise<PipelineRun>;
   onApprovePipeline: (
@@ -92,6 +98,9 @@ export const SkillForgePanel: React.FC<SkillForgePanelProps> = ({
   skills,
   tasks,
   activePipelineRun,
+  pipelineRuns = [],
+  onSelectPipelineRun,
+  onRefreshPipelineRuns,
   onStartPipeline,
   onInventPipeline,
   onApprovePipeline,
@@ -110,6 +119,11 @@ export const SkillForgePanel: React.FC<SkillForgePanelProps> = ({
   const [pipelineBusy, setPipelineBusy] = useState(false);
   const [inventing, setInventing] = useState(false);
   const [forgeError, setForgeError] = useState<string | null>(null);
+  const [expandedStages, setExpandedStages] = useState<number[]>([1, 2, 3, 4, 5]);
+  const [stagedArtifactTab, setStagedArtifactTab] = useState<
+    'SKILL.md' | 'index.mjs' | 'skill.config.json' | 'README.md' | 'tests.json'
+  >('index.mjs');
+  const [refreshingRuns, setRefreshingRuns] = useState(false);
 
   // Approval gate local controls
   const [rejectedDeps, setRejectedDeps] = useState<string[]>([]);
@@ -135,12 +149,50 @@ export const SkillForgePanel: React.FC<SkillForgePanelProps> = ({
   const [taskPriority, setTaskPriority] = useState<TaskPriority>('normal');
   const [addingTask, setAddingTask] = useState(false);
 
-  // Reset approval form controls when plan changes
+  // Reset approval form controls and keep active/completed stages accessible when run updates
   useEffect(() => {
     setRejectedDeps([]);
     setRestrictedPerms([]);
     setModificationNotes('');
   }, [activePipelineRun?.id, activePipelineRun?.updatedAt]);
+
+  useEffect(() => {
+    if (!activePipelineRun) return;
+    setExpandedStages((prev) => {
+      const next = new Set(prev);
+      for (const st of activePipelineRun.stages) {
+        if (st.status !== 'pending' && st.status !== 'skipped') {
+          next.add(st.stage);
+        }
+      }
+      return Array.from(next).sort((a, b) => a - b);
+    });
+  }, [activePipelineRun?.id, activePipelineRun?.currentStage, activePipelineRun?.status]);
+
+  const toggleStageExpanded = (stageNum: number) => {
+    setExpandedStages((prev) =>
+      prev.includes(stageNum) ? prev.filter((n) => n !== stageNum) : [...prev, stageNum],
+    );
+  };
+
+  const allExpanded = expandedStages.length === 12;
+  const toggleAllStages = () => {
+    if (allExpanded) {
+      setExpandedStages(activePipelineRun ? [activePipelineRun.currentStage] : []);
+    } else {
+      setExpandedStages([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    }
+  };
+
+  const handleRefreshRuns = async () => {
+    if (!onRefreshPipelineRuns || refreshingRuns) return;
+    setRefreshingRuns(true);
+    try {
+      await onRefreshPipelineRuns();
+    } finally {
+      setRefreshingRuns(false);
+    }
+  };
 
   // Auto-open inspector when pipeline finishes Stage 12
   useEffect(() => {
@@ -305,7 +357,13 @@ export const SkillForgePanel: React.FC<SkillForgePanelProps> = ({
           skillName: skill.name,
         }),
       });
-      const data = await res.json();
+      const raw = await res.text();
+      let data: unknown = raw;
+      try {
+        data = raw ? JSON.parse(raw) : {};
+      } catch {
+        data = { ok: res.ok, error: raw || `HTTP ${res.status}` };
+      }
       setSandboxOutput(JSON.stringify(data, null, 2));
     } catch (err) {
       setSandboxOutput(
@@ -429,70 +487,419 @@ export const SkillForgePanel: React.FC<SkillForgePanelProps> = ({
               {forgeError && <p className="text-xs text-rose-400">{forgeError}</p>}
             </form>
 
+            {/* Pipeline Run History Selector */}
+            {pipelineRuns.length > 0 && (
+              <div className="p-3 bg-[#141B28] border border-white/10 rounded-xl space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-slate-200">
+                    Pipeline Run History ({pipelineRuns.length})
+                  </span>
+                  {onRefreshPipelineRuns && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRefreshRuns()}
+                      disabled={refreshingRuns}
+                      className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${refreshingRuns ? 'animate-spin' : ''}`} />
+                      <span>Refresh</span>
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {pipelineRuns.slice(0, 8).map((runItem) => {
+                    const isSelected = activePipelineRun?.id === runItem.id;
+                    const completedStages = runItem.stages.filter(
+                      (s) => s.status === 'completed',
+                    ).length;
+                    return (
+                      <button
+                        key={runItem.id}
+                        type="button"
+                        onClick={() => onSelectPipelineRun?.(runItem)}
+                        className={`px-2.5 py-1.5 text-left rounded-lg border text-[11px] transition-colors cursor-pointer max-w-[240px] ${
+                          isSelected
+                            ? 'bg-[#222B3D] border-amber-500/50 text-white'
+                            : 'bg-[#090C12] border-white/10 text-slate-300 hover:border-white/25'
+                        }`}
+                      >
+                        <div className="font-medium truncate">
+                          {runItem.plan?.skillName || runItem.goal}
+                        </div>
+                        <div className="text-[10px] text-slate-400 tabular-nums truncate">
+                          Stage {completedStages}/12 · {runItem.status.replace(/_/g, ' ')}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {/* Active 12-Stage Pipeline Run Panel */}
             {activePipelineRun && (
               <div className="p-4 bg-[#141B28] border border-white/15 rounded-xl space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
-                  <div className="min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3">
+                  <div className="min-w-0 space-y-0.5">
                     <div className="text-xs font-semibold text-white truncate">
                       {activePipelineRun.plan?.skillName || 'Engineering Pipeline'}
                     </div>
                     <div className="text-[11px] text-slate-400 truncate">
                       Goal: {activePipelineRun.goal}
                     </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400 tabular-nums">
+                      <span>
+                        Stage {activePipelineRun.currentStage} of 12
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="capitalize">
+                        {activePipelineRun.status.replace(/_/g, ' ')}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        Repairs: {activePipelineRun.repairAttempts.length}/
+                        {activePipelineRun.maxRepairAttempts}
+                      </span>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-3 shrink-0">
-                    <span className="text-[11px] font-mono text-slate-400 tabular-nums">
-                      Repairs: {activePipelineRun.repairAttempts.length}/
-                      {activePipelineRun.maxRepairAttempts}
-                    </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={toggleAllStages}
+                      className="px-2.5 py-1.5 bg-[#090C12] hover:bg-[#1B2333] border border-white/10 text-slate-200 rounded-lg text-[11px] font-medium whitespace-nowrap cursor-pointer"
+                    >
+                      {allExpanded ? 'Collapse Pending' : 'Expand All 12 Steps'}
+                    </button>
                     <button
                       type="button"
                       onClick={onClearPipelineRun}
-                      className="text-[11px] text-slate-400 hover:text-white cursor-pointer"
+                      className="text-[11px] text-slate-400 hover:text-white px-2 py-1.5 cursor-pointer"
                     >
-                      Close Run
+                      Close
                     </button>
                   </div>
                 </div>
 
-                {/* 12-Stage Grid */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {/* Progress Strip */}
+                <div className="grid grid-cols-12 gap-1" aria-label="12-stage progress bar">
+                  {activePipelineRun.stages.map((st) => (
+                    <button
+                      key={`bar_${st.stage}`}
+                      type="button"
+                      title={`Stage ${st.stage}: ${st.name} (${st.status})`}
+                      onClick={() => {
+                        if (!expandedStages.includes(st.stage)) {
+                          toggleStageExpanded(st.stage);
+                        }
+                      }}
+                      className={`h-1.5 rounded-sm transition-colors cursor-pointer ${
+                        st.status === 'completed'
+                          ? 'bg-emerald-500'
+                          : st.status === 'awaiting_approval'
+                            ? 'bg-amber-400'
+                            : st.status === 'running'
+                              ? 'bg-sky-400'
+                              : st.status === 'failed'
+                                ? 'bg-rose-500'
+                                : 'bg-white/10'
+                      }`}
+                    />
+                  ))}
+                </div>
+
+                {/* Sequential 12-Stage Expandable Step-by-Step Inspector */}
+                <div className="bg-[#090C12] border border-white/10 rounded-xl divide-y divide-white/10 overflow-hidden">
                   {activePipelineRun.stages.map((st) => {
+                    const isOpen = expandedStages.includes(st.stage);
                     const icon =
                       st.status === 'completed' ? (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
                       ) : st.status === 'awaiting_approval' ? (
-                        <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <Clock className="w-4 h-4 text-amber-400 shrink-0" />
                       ) : st.status === 'failed' ? (
-                        <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                        <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
                       ) : st.status === 'running' ? (
-                        <Cpu className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                        <Cpu className="w-4 h-4 text-sky-400 shrink-0" />
                       ) : (
-                        <Circle className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                        <Circle className="w-4 h-4 text-slate-600 shrink-0" />
                       );
+
+                    const statusLabel =
+                      st.status === 'completed'
+                        ? 'Completed'
+                        : st.status === 'awaiting_approval'
+                          ? 'Awaiting Approval'
+                          : st.status === 'failed'
+                            ? 'Failed'
+                            : st.status === 'running'
+                              ? 'Running'
+                              : st.status === 'skipped'
+                                ? 'Skipped'
+                                : 'Pending';
+
+                    const stagedArtifactMap = activePipelineRun.artifacts
+                      ? {
+                          'SKILL.md': activePipelineRun.artifacts.skillMd,
+                          'index.mjs': activePipelineRun.artifacts.code,
+                          'skill.config.json': activePipelineRun.artifacts.configJson,
+                          'README.md': activePipelineRun.artifacts.readmeMd,
+                          'tests.json': activePipelineRun.artifacts.testsJson,
+                        }
+                      : null;
 
                     return (
                       <div
                         key={st.stage}
-                        className={`p-2.5 rounded-lg border text-xs space-y-1 ${
+                        className={
                           st.status === 'awaiting_approval'
-                            ? 'bg-amber-500/10 border-amber-500/40'
+                            ? 'bg-amber-500/[0.06]'
                             : st.status === 'failed'
-                              ? 'bg-rose-500/10 border-rose-500/35'
-                              : 'bg-[#090C12] border-white/10'
-                        }`}
+                              ? 'bg-rose-500/[0.06]'
+                              : ''
+                        }
                       >
-                        <div className="flex items-center gap-2">
-                          {icon}
-                          <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                            {String(st.stage).padStart(2, '0')}
+                        <button
+                          type="button"
+                          onClick={() => toggleStageExpanded(st.stage)}
+                          aria-expanded={isOpen}
+                          className="w-full px-3.5 py-3 flex items-start justify-between gap-3 text-left hover:bg-white/[0.03] transition-colors cursor-pointer"
+                        >
+                          <div className="flex items-start gap-2.5 min-w-0">
+                            <span className="mt-0.5">{icon}</span>
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-2 text-xs">
+                                <span className="font-mono text-slate-400 tabular-nums">
+                                  {String(st.stage).padStart(2, '0')}.
+                                </span>
+                                <span className="font-semibold text-white">{st.name}</span>
+                                <span className="text-slate-600" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span
+                                  className={`text-[11px] font-medium ${
+                                    st.status === 'completed'
+                                      ? 'text-emerald-400'
+                                      : st.status === 'awaiting_approval'
+                                        ? 'text-amber-300'
+                                        : st.status === 'failed'
+                                          ? 'text-rose-400'
+                                          : st.status === 'running'
+                                            ? 'text-sky-300'
+                                            : 'text-slate-500'
+                                  }`}
+                                >
+                                  {statusLabel}
+                                </span>
+                                {st.status !== 'pending' && (
+                                  <>
+                                    <span className="text-slate-600" aria-hidden="true">
+                                      ·
+                                    </span>
+                                    <span className="text-[11px] text-slate-500 tabular-nums">
+                                      {new Date(st.updatedAt).toLocaleTimeString([], {
+                                        hour: '2-digit',
+                                        minute: '2-digit',
+                                        second: '2-digit',
+                                      })}
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-slate-300 leading-relaxed">
+                                {st.summary}
+                              </p>
+                            </div>
+                          </div>
+                          <span className="text-slate-500 mt-0.5 shrink-0">
+                            {isOpen ? (
+                              <ChevronDown className="w-4 h-4" />
+                            ) : (
+                              <ChevronRight className="w-4 h-4" />
+                            )}
                           </span>
-                          <span className="font-medium text-slate-200 truncate">{st.name}</span>
-                        </div>
-                        <p className="text-[11px] text-slate-400 leading-snug line-clamp-2">
-                          {st.summary}
-                        </p>
+                        </button>
+
+                        {isOpen && (
+                          <div className="px-4 pb-3.5 pl-10 space-y-2.5 text-[11px]">
+                            {st.details && (
+                              <pre className="p-2.5 bg-[#10151F] border border-white/10 rounded-lg font-mono text-[11px] text-slate-300 whitespace-pre-wrap leading-relaxed overflow-x-auto">
+                                {st.details}
+                              </pre>
+                            )}
+
+                            {/* Stage 1 Inputs & Outputs */}
+                            {st.stage === 1 && activePipelineRun.plan && !st.details && (
+                              <div className="p-2.5 bg-[#10151F] border border-white/10 rounded-lg space-y-1 text-slate-300">
+                                <div>Expected Inputs: {activePipelineRun.plan.expectedInputs}</div>
+                                <div>Expected Outputs: {activePipelineRun.plan.expectedOutputs}</div>
+                              </div>
+                            )}
+
+                            {/* Stage 2 Inspection Details */}
+                            {st.stage === 2 &&
+                              activePipelineRun.inspectionSummary &&
+                              !st.details && (
+                                <pre className="p-2.5 bg-[#10151F] border border-white/10 rounded-lg font-mono text-slate-300 whitespace-pre-wrap">
+                                  {activePipelineRun.inspectionSummary}
+                                </pre>
+                              )}
+
+                            {/* Stage 3 Research & npm links */}
+                            {st.stage === 3 && activePipelineRun.plan && (
+                              <div className="space-y-1 text-slate-300">
+                                {activePipelineRun.plan.dependencies.map((d) => (
+                                  <div key={d.name} className="flex flex-wrap items-center gap-2">
+                                    <span className="font-mono text-white">
+                                      {d.name}@{d.version}
+                                    </span>
+                                    <span className="text-slate-500" aria-hidden="true">
+                                      ·
+                                    </span>
+                                    <a
+                                      href={d.sourceUrl}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="text-amber-400 hover:underline"
+                                    >
+                                      {d.sourceUrl}
+                                    </a>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {/* Stage 7 Staged Artifacts Code & Files Viewer */}
+                            {st.stage === 7 && stagedArtifactMap && (
+                              <div className="space-y-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="text-slate-400 font-medium">
+                                    Generated Staged Files ({activePipelineRun.stagingDir || 'staging'})
+                                  </span>
+                                  <div className="flex flex-wrap gap-1">
+                                    {(
+                                      Object.keys(stagedArtifactMap) as Array<
+                                        keyof typeof stagedArtifactMap
+                                      >
+                                    ).map((fname) => (
+                                      <button
+                                        key={fname}
+                                        type="button"
+                                        onClick={() => setStagedArtifactTab(fname)}
+                                        className={`px-2 py-1 text-[10px] font-mono rounded cursor-pointer ${
+                                          stagedArtifactTab === fname
+                                            ? 'bg-[#222B3D] text-white'
+                                            : 'bg-[#10151F] text-slate-400 hover:text-slate-200'
+                                        }`}
+                                      >
+                                        {fname}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                                <pre className="p-2.5 bg-[#10151F] border border-white/10 rounded-lg font-mono text-[11px] text-slate-300 overflow-x-auto max-h-56">
+                                  {stagedArtifactMap[stagedArtifactTab]}
+                                </pre>
+                              </div>
+                            )}
+
+                            {/* Stage 8 Security Checklist */}
+                            {st.stage === 8 && activePipelineRun.securityChecks.length > 0 && (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
+                                {activePipelineRun.securityChecks.map((chk, idx) => (
+                                  <div
+                                    key={idx}
+                                    className="flex items-start gap-1.5 text-slate-300"
+                                  >
+                                    {chk.passed ? (
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                                    ) : (
+                                      <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                                    )}
+                                    <span>
+                                      <strong className="text-slate-200">{chk.check}:</strong>{' '}
+                                      {chk.detail}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {/* Stage 10 Sandbox Results */}
+                            {st.stage === 10 && activePipelineRun.sandboxResults.length > 0 && (
+                              <div className="space-y-2 pt-1">
+                                {activePipelineRun.sandboxResults.map((res, idx) => (
+                                  <div
+                                    key={idx}
+                                    className="p-2.5 bg-[#10151F] border border-white/10 rounded-lg space-y-1"
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span
+                                        className={
+                                          res.passed
+                                            ? 'font-medium text-emerald-400'
+                                            : 'font-medium text-rose-400'
+                                        }
+                                      >
+                                        {res.passed ? 'PASS' : 'FAIL'} · {res.label}
+                                      </span>
+                                      <span className="font-mono text-slate-500 tabular-nums">
+                                        {res.durationMs}ms
+                                      </span>
+                                    </div>
+                                    {res.error && <div className="text-rose-300">{res.error}</div>}
+                                    {res.output !== undefined && (
+                                      <pre className="font-mono text-[10px] text-slate-300 overflow-x-auto max-h-24">
+                                        {JSON.stringify(res.output, null, 2)}
+                                      </pre>
+                                    )}
+                                    {res.sandboxFilesAfter && res.sandboxFilesAfter.length > 0 && (
+                                      <div className="text-[10px] font-mono text-amber-300/90">
+                                        Sandbox workspace after test:{' '}
+                                        {res.sandboxFilesAfter.join(', ')}
+                                      </div>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {/* Stage 11 Self-Repair History */}
+                            {st.stage === 11 && activePipelineRun.repairAttempts.length > 0 && (
+                              <div className="space-y-2 pt-1">
+                                {activePipelineRun.repairAttempts.map((rep) => (
+                                  <div
+                                    key={rep.attempt}
+                                    className="p-2.5 bg-[#10151F] border border-amber-500/25 rounded-lg space-y-1 text-slate-300"
+                                  >
+                                    <div className="flex items-center justify-between gap-2 font-mono text-amber-300">
+                                      <span>
+                                        Attempt #{rep.attempt} · Failed at Stage {rep.stageFailed}
+                                      </span>
+                                      <span
+                                        className={
+                                          rep.passedAfterFix
+                                            ? 'text-emerald-400'
+                                            : 'text-slate-400'
+                                        }
+                                      >
+                                        {rep.passedAfterFix ? 'Verified After Fix' : 'Retried'}
+                                      </span>
+                                    </div>
+                                    <div className="text-rose-300">Error: {rep.errorMessage}</div>
+                                    <div>Root Cause: {rep.rootCauseAnalysis}</div>
+                                    <div>Fix Applied: {rep.fixApplied}</div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {!st.details && st.status === 'pending' && (
+                              <p className="text-slate-500">
+                                Waiting for preceding stages to reach step {st.stage}.
+                              </p>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -697,122 +1104,21 @@ export const SkillForgePanel: React.FC<SkillForgePanelProps> = ({
                   </div>
                 )}
 
-                {/* Stage 8–12 Results: Security Review, Repair Log, Sandbox Results, Completion Report */}
-                {(activePipelineRun.securityChecks.length > 0 ||
-                  activePipelineRun.sandboxResults.length > 0 ||
-                  activePipelineRun.repairAttempts.length > 0 ||
-                  activePipelineRun.completionReport ||
-                  activePipelineRun.error) && (
-                  <div className="space-y-3 pt-1">
-                    {activePipelineRun.securityChecks.length > 0 && (
-                      <div className="p-3 bg-[#090C12] border border-white/10 rounded-lg space-y-1.5">
-                        <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                          <span>Stage 8 Code & Security Checks</span>
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                          {activePipelineRun.securityChecks.map((chk, idx) => (
-                            <div
-                              key={idx}
-                              className="text-[11px] flex items-start gap-1.5 text-slate-300"
-                            >
-                              {chk.passed ? (
-                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-                              ) : (
-                                <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
-                              )}
-                              <span>
-                                <strong className="text-slate-200">{chk.check}:</strong> {chk.detail}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
+                {activePipelineRun.completionReport && (
+                  <div className="p-3 bg-emerald-500/10 border border-emerald-500/35 rounded-lg space-y-1">
+                    <div className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
+                      <FolderGit2 className="w-3.5 h-3.5" />
+                      <span>Stage 12 Completion Report (Activated)</span>
+                    </div>
+                    <pre className="text-[11px] font-mono text-emerald-200/90 whitespace-pre-wrap leading-relaxed">
+                      {activePipelineRun.completionReport}
+                    </pre>
+                  </div>
+                )}
 
-                    {activePipelineRun.repairAttempts.length > 0 && (
-                      <div className="p-3 bg-[#090C12] border border-amber-500/30 rounded-lg space-y-2">
-                        <div className="text-xs font-semibold text-amber-300 flex items-center gap-1.5">
-                          <Wrench className="w-3.5 h-3.5" />
-                          <span>
-                            Stage 11 Self-Repair Log ({activePipelineRun.repairAttempts.length}/
-                            {activePipelineRun.maxRepairAttempts} attempts)
-                          </span>
-                        </div>
-                        <div className="space-y-1.5">
-                          {activePipelineRun.repairAttempts.map((rep) => (
-                            <div
-                              key={rep.attempt}
-                              className="p-2 bg-[#10151F] rounded text-[11px] text-slate-300 space-y-0.5"
-                            >
-                              <div className="font-mono text-amber-300">
-                                Attempt #{rep.attempt} · Failed Stage {rep.stageFailed}
-                              </div>
-                              <div>Cause: {rep.rootCauseAnalysis}</div>
-                              <div>Fix: {rep.fixApplied}</div>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {activePipelineRun.sandboxResults.length > 0 && (
-                      <div className="p-3 bg-[#090C12] border border-white/10 rounded-lg space-y-2">
-                        <div className="text-xs font-semibold text-slate-200">
-                          Stage 10 Isolated Sandbox Execution Results
-                        </div>
-                        <div className="space-y-2">
-                          {activePipelineRun.sandboxResults.map((res, idx) => (
-                            <div
-                              key={idx}
-                              className="p-2.5 bg-[#10151F] border border-white/10 rounded-lg text-[11px] space-y-1"
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span
-                                  className={
-                                    res.passed
-                                      ? 'font-medium text-emerald-400'
-                                      : 'font-medium text-rose-400'
-                                  }
-                                >
-                                  {res.passed ? 'PASS' : 'FAIL'} · {res.label}
-                                </span>
-                                <span className="font-mono text-slate-500">{res.durationMs}ms</span>
-                              </div>
-                              {res.error && <div className="text-rose-300">{res.error}</div>}
-                              {res.output !== undefined && (
-                                <pre className="font-mono text-[10px] text-slate-300 overflow-x-auto max-h-24">
-                                  {JSON.stringify(res.output, null, 2)}
-                                </pre>
-                              )}
-                              {res.sandboxFilesAfter && res.sandboxFilesAfter.length > 0 && (
-                                <div className="text-[10px] font-mono text-amber-300/90 pt-1">
-                                  Sandbox workspace after test: {res.sandboxFilesAfter.join(', ')}
-                                </div>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {activePipelineRun.completionReport && (
-                      <div className="p-3 bg-emerald-500/10 border border-emerald-500/35 rounded-lg space-y-1">
-                        <div className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
-                          <FolderGit2 className="w-3.5 h-3.5" />
-                          <span>Stage 12 Completion Report (Activated)</span>
-                        </div>
-                        <pre className="text-[11px] font-mono text-emerald-200/90 whitespace-pre-wrap leading-relaxed">
-                          {activePipelineRun.completionReport}
-                        </pre>
-                      </div>
-                    )}
-
-                    {activePipelineRun.error && (
-                      <div className="p-3 bg-rose-500/10 border border-rose-500/35 rounded-lg text-xs text-rose-300">
-                        {activePipelineRun.error}
-                      </div>
-                    )}
+                {activePipelineRun.error && (
+                  <div className="p-3 bg-rose-500/10 border border-rose-500/35 rounded-lg text-xs text-rose-300">
+                    {activePipelineRun.error}
                   </div>
                 )}
               </div>

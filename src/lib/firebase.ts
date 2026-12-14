@@ -28,6 +28,7 @@ import {
   ForgedSkill,
   MemoryCategory,
   MemoryEntry,
+  PersistedDesktopTask,
   SoulConfig,
   TaskItem,
   TaskPriority,
@@ -460,6 +461,97 @@ export async function deleteMessageDoc(uid: string, messageId: string): Promise<
   const path = `users/${uid}/messages/${safeId}`;
   try {
     await deleteDoc(doc(db, 'users', uid, 'messages', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export type { PersistedDesktopTask };
+
+export async function loadDesktopTasks(uid: string): Promise<PersistedDesktopTask[]> {
+  const path = `users/${uid}/desktopTasks`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'desktopTasks'),
+      where('ownerId', '==', uid),
+      orderBy('updatedAt', 'desc'),
+      limit(30),
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: d.id,
+        goal: data.goal,
+        status: data.status,
+        phase: data.phase,
+        activeApp: typeof data.activeApp === 'string' ? data.activeApp : undefined,
+        activeWindowTitle: typeof data.activeWindowTitle === 'string' ? data.activeWindowTitle : undefined,
+        stepsSummary: typeof data.stepsSummary === 'string' ? data.stepsSummary : undefined,
+        recoverySummary: typeof data.recoverySummary === 'string' ? data.recoverySummary : undefined,
+        outcomeSummary: typeof data.outcomeSummary === 'string' ? data.outcomeSummary : undefined,
+        error: typeof data.error === 'string' ? data.error : undefined,
+        createdAt: data.createdAt?.toDate?.()?.toISOString() || new Date().toISOString(),
+        updatedAt: data.updatedAt?.toDate?.()?.toISOString() || new Date().toISOString(),
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveDesktopTaskDoc(uid: string, task: PersistedDesktopTask): Promise<void> {
+  const safeId = sanitizeId(task.id);
+  const path = `users/${uid}/desktopTasks/${safeId}`;
+  const ref = doc(db, 'users', uid, 'desktopTasks', safeId);
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists() && (existing.data()?.status === 'completed' || existing.data()?.status === 'aborted')) {
+      return;
+    }
+    const payload: Record<string, unknown> = {
+      ownerId: uid,
+      goal: clampStr(task.goal, 500, 'Desktop workflow'),
+      status: task.status,
+      phase: task.phase,
+    };
+    if (task.activeApp) payload.activeApp = clampStr(task.activeApp, 120, '');
+    if (task.activeWindowTitle) payload.activeWindowTitle = clampStr(task.activeWindowTitle, 240, '');
+    if (task.stepsSummary) payload.stepsSummary = clampStr(task.stepsSummary, 4000, '');
+    if (task.recoverySummary) payload.recoverySummary = clampStr(task.recoverySummary, 2000, '');
+    if (task.outcomeSummary) payload.outcomeSummary = clampStr(task.outcomeSummary, 1000, '');
+    if (task.error) payload.error = clampStr(task.error, 1000, '');
+
+    if (!existing.exists()) {
+      await setDoc(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const updatePayload: Record<string, unknown> = {
+        status: payload.status,
+        phase: payload.phase,
+        updatedAt: serverTimestamp(),
+      };
+      if (payload.activeApp) updatePayload.activeApp = payload.activeApp;
+      if (payload.activeWindowTitle) updatePayload.activeWindowTitle = payload.activeWindowTitle;
+      if (payload.stepsSummary) updatePayload.stepsSummary = payload.stepsSummary;
+      if (payload.recoverySummary) updatePayload.recoverySummary = payload.recoverySummary;
+      if (payload.outcomeSummary) updatePayload.outcomeSummary = payload.outcomeSummary;
+      if (payload.error) updatePayload.error = payload.error;
+      await updateDoc(ref, updatePayload);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteDesktopTaskDoc(uid: string, taskId: string): Promise<void> {
+  const safeId = sanitizeId(taskId);
+  const path = `users/${uid}/desktopTasks/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'desktopTasks', safeId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

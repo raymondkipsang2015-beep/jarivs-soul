@@ -5,6 +5,8 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
 import { GoogleGenAI, Type } from '@google/genai';
+import { generateUnifiedContent, safeParseAiJson } from './aiProviderRouter';
+import { orbStateController } from './orbStateController';
 
 const execFileAsync = promisify(execFile);
 const nodeRequire = createRequire(import.meta.url);
@@ -203,54 +205,24 @@ const NPM_PKG_REGEX = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 
 const runsStore = new Map<string, PipelineRun>();
 
-const FALLBACK_MODELS = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
-
 async function generateWithRetry(
-  ai: GoogleGenAI,
+  ai: GoogleGenAI | null,
   req: Parameters<GoogleGenAI['models']['generateContent']>[0],
-  maxAttempts = 4,
+  _maxAttempts = 4,
   perAttemptTimeoutMs = 25000,
 ) {
-  let lastErr: unknown;
-  const startModel = req.model || 'gemini-4-hydrogen';
-  const candidates = [
-    startModel,
-    ...FALLBACK_MODELS.filter((m) => m !== startModel),
-  ];
-
-  for (let i = 0; i < maxAttempts; i++) {
-    const modelToUse = candidates[i % candidates.length];
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const apiPromise = ai.models.generateContent({
-        ...req,
-        model: modelToUse,
-      });
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          reject(new Error(`503 Gemini request timeout after ${perAttemptTimeoutMs}ms on ${modelToUse}`));
-        }, perAttemptTimeoutMs);
-      });
-      const result = await Promise.race([apiPromise, timeoutPromise]);
-      if (timer) clearTimeout(timer);
-      return result;
-    } catch (err) {
-      if (timer) clearTimeout(timer);
-      lastErr = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTransient =
-        msg.includes('503') ||
-        msg.includes('429') ||
-        msg.includes('UNAVAILABLE') ||
-        msg.toLowerCase().includes('high demand') ||
-        msg.toLowerCase().includes('timeout');
-      if (!isTransient || i === maxAttempts - 1) {
-        throw err;
-      }
-      await new Promise((r) => setTimeout(r, 1000 * Math.pow(1.6, i)));
-    }
-  }
-  throw lastErr;
+  return generateUnifiedContent(ai, {
+    model: typeof req.model === 'string' ? req.model : 'gemini-4-hydrogen',
+    contents: req.contents,
+    config: req.config as {
+      systemInstruction?: string;
+      responseMimeType?: string;
+      responseSchema?: unknown;
+      tools?: unknown[];
+      toolConfig?: unknown;
+    },
+    timeoutMs: perAttemptTimeoutMs,
+  });
 }
 
 export function getPipelineDirs(rootDir: string) {
@@ -462,8 +434,15 @@ function createConfinedFs(workspaceDir: string) {
     },
     writeFile: (relPath: unknown, content: unknown) => {
       const target = resolveInside(workspaceDir, coercePathInput(relPath));
+      const text = String(content ?? '');
+      if (Buffer.byteLength(text, 'utf8') > 512 * 1024) {
+        throw new Error('Sandbox writeFile limit exceeded (max 512 KB per file).');
+      }
+      if (!fs.existsSync(target) && listRelativeFiles(workspaceDir).length >= 100) {
+        throw new Error('Sandbox workspace file count limit exceeded (max 100 entries).');
+      }
       fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, String(content), 'utf8');
+      fs.writeFileSync(target, text, 'utf8');
       return true;
     },
     rename: (fromRel: unknown, toRel: unknown) => {
@@ -476,6 +455,10 @@ function createConfinedFs(workspaceDir: string) {
     copyFile: (fromRel: unknown, toRel: unknown) => {
       const src = resolveInside(workspaceDir, coercePathInput(fromRel));
       const dst = resolveInside(workspaceDir, coercePathInput(toRel));
+      const st = fs.statSync(src);
+      if (st.size > 512 * 1024) {
+        throw new Error('Sandbox copyFile limit exceeded (max 512 KB).');
+      }
       fs.mkdirSync(path.dirname(dst), { recursive: true });
       fs.copyFileSync(src, dst);
       return true;
@@ -520,67 +503,140 @@ export async function executeSkillCodeInSandbox(
       ? createConfinedFs(options.workspaceDir)
       : undefined;
 
-  const requirePkg = (pkgName: string) => {
+  const hardenVmCallable = <T extends (...callArgs: never[]) => unknown>(fn: T): T => {
+    try {
+      Object.setPrototypeOf(fn, null);
+      Object.freeze(fn);
+    } catch {
+      // ignore if non-configurable
+    }
+    return fn;
+  };
+
+  const hardenedFs = confinedFs
+    ? (() => {
+        const obj = Object.create(null) as Record<string, unknown>;
+        for (const [k, v] of Object.entries(confinedFs)) {
+          obj[k] =
+            typeof v === 'function'
+              ? hardenVmCallable(v as (...callArgs: never[]) => unknown)
+              : v;
+        }
+        return Object.freeze(obj);
+      })()
+    : undefined;
+
+  const requirePkg = hardenVmCallable((pkgName: string) => {
     if (!approvedSet.has(pkgName)) {
       throw new Error(
         `Dependency "${pkgName}" is not approved for this skill. Approved: [${Array.from(approvedSet).join(', ')}]`,
       );
     }
     return nodeRequire(pkgName);
-  };
+  });
 
   try {
-    const sandboxCtxObj = {
-      fs: confinedFs,
-      requirePkg,
-      permissions: Array.from(permissions),
-    };
-
-    const sandbox = {
-      Math,
-      Date,
-      JSON,
-      Array,
-      Object,
-      String,
-      Number,
-      Boolean,
-      RegExp,
-      Intl,
-      Map,
-      Set,
-      Promise,
-      URL,
-      URLSearchParams,
-      parseInt,
-      parseFloat,
-      isNaN,
-      isFinite,
-      __args: JSON.parse(JSON.stringify(args || {})),
-      __ctx: sandboxCtxObj,
+    const argsJson = JSON.stringify(args || {});
+    const permissionsJson = JSON.stringify(Array.from(permissions));
+    const sandbox: Record<string, unknown> = {
+      __argsJson: argsJson,
+      __permissionsJson: permissionsJson,
+      __hostFs: hardenedFs,
+      __hostRequirePkg: requirePkg,
     };
 
     const sanitizedCode = code
       .replace(/^\s*export\s+default\s+/gm, '')
       .replace(/^\s*export\s+(?=async\s+function\s+run\b|function\s+run\b)/gm, '');
 
-    const context = vm.createContext(sandbox);
+    const context = vm.createContext(sandbox, {
+      codeGeneration: { strings: false, wasm: false },
+    });
     const wrapped = `(function() {
       "use strict";
+      const __args = JSON.parse(__argsJson);
+      const __perms = Object.freeze(JSON.parse(__permissionsJson));
+      const __hFs = __hostFs;
+      const __hRequirePkg = __hostRequirePkg;
+      __argsJson = undefined;
+      __permissionsJson = undefined;
+      __hostFs = undefined;
+      __hostRequirePkg = undefined;
+
+      const __copyStrArr = (arr) => {
+        const out = [];
+        for (let i = 0; i < arr.length; i++) out.push(String(arr[i]));
+        return out;
+      };
+      const __vmFs = __hFs ? Object.freeze({
+        root: '.',
+        exists: (p) => Boolean(__hFs.exists(p)),
+        mkdir: (p) => Boolean(__hFs.mkdir(p)),
+        readdir: (p, opts) => {
+          const raw = __hFs.readdir(p, opts);
+          if (opts && opts.withFileTypes) {
+            const out = [];
+            for (let i = 0; i < raw.length; i++) {
+              const e = raw[i];
+              const isDir = Boolean(e.isDirectory());
+              const isF = Boolean(e.isFile());
+              out.push({ name: String(e.name), isDirectory: () => isDir, isFile: () => isF });
+            }
+            return out;
+          }
+          return __copyStrArr(raw);
+        },
+        readdirEntries: (p) => {
+          const raw = __hFs.readdirEntries(p);
+          const out = [];
+          for (let i = 0; i < raw.length; i++) {
+            const e = raw[i];
+            const isDir = Boolean(e.isDirectory());
+            const isF = Boolean(e.isFile());
+            out.push({ name: String(e.name), isDirectory: () => isDir, isFile: () => isF });
+          }
+          return out;
+        },
+        stat: (p) => {
+          const s = __hFs.stat(p);
+          const isDir = Boolean(s.isDirectory());
+          const isF = Boolean(s.isFile());
+          return { size: Number(s.size), mtimeMs: Number(s.mtimeMs), isDirectory: () => isDir, isFile: () => isF };
+        },
+        readFile: (p) => String(__hFs.readFile(p)),
+        writeFile: (p, c) => Boolean(__hFs.writeFile(p, c)),
+        rename: (a, b) => Boolean(__hFs.rename(a, b)),
+        copyFile: (a, b) => Boolean(__hFs.copyFile(a, b)),
+        unlink: (p) => Boolean(__hFs.unlink(p)),
+        listTree: () => __copyStrArr(__hFs.listTree()),
+        extname: (p) => String(__hFs.extname(p)),
+        basename: (p, ext) => String(__hFs.basename(p, ext)),
+        dirname: (p) => String(__hFs.dirname(p)),
+        join: (...parts) => String(__hFs.join(...parts)),
+      }) : undefined;
+      const __vmCtx = Object.freeze({
+        fs: __vmFs,
+        requirePkg: (pkg) => __hRequirePkg(pkg),
+        permissions: __perms,
+      });
+
       ${sanitizedCode}
       if (typeof run !== "function") {
         throw new Error("Skill code must define function run(args, ctx)");
       }
-      return run(__args, __ctx);
+      return run(__args, __vmCtx);
     })()`;
 
     const rawResult = vm.runInContext(wrapped, context, { timeout: timeoutMs });
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const resolvedResult = await Promise.race([
       Promise.resolve(rawResult),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error(`Execution timed out after ${timeoutMs}ms`)), timeoutMs),
-      ),
-    ]);
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Execution timed out after ${timeoutMs}ms`)), timeoutMs);
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
     const safeResult =
       resolvedResult === undefined ? null : JSON.parse(JSON.stringify(resolvedResult));
     return {
@@ -599,7 +655,7 @@ export async function executeSkillCodeInSandbox(
   }
 }
 
-function runStaticSecurityInspection(
+export function runStaticSecurityInspection(
   artifacts: GeneratedArtifacts,
   plan: SkillImplementationPlan,
 ): { passed: boolean; checks: SecurityCheckResult[] } {
@@ -638,10 +694,13 @@ function runStaticSecurityInspection(
   // 3. Dangerous primitives check
   const forbiddenPatterns: Array<{ re: RegExp; label: string }> = [
     { re: /\bchild_process\b/, label: 'child_process access' },
-    { re: /\bprocess\.exit\b|\bprocess\.env\b|\bprocess\.kill\b/, label: 'process access' },
+    { re: /\bprocess\.exit\b|\bprocess\.env\b|\bprocess\.kill\b|\bprocess\.binding\b/, label: 'process access' },
     { re: /\beval\s*\(|\bnew\s+Function\s*\(/, label: 'dynamic code evaluation (eval/Function)' },
-    { re: /\brequire\s*\(\s*['"](fs|node:fs|os|net|http|https|dgram|cluster)['"]\s*\)/, label: 'raw Node core module import' },
-    { re: /\bimport\s+.*['"](fs|node:fs|child_process)['"]/, label: 'raw ES import of restricted Node module' },
+    { re: /\.constructor\b|\[\s*['"]constructor['"]\s*\]/, label: 'constructor prototype reflection' },
+    { re: /\bglobalThis\b|\bWebAssembly\b/, label: 'global scope / wasm escape' },
+    { re: /\bimport\s*\(/, label: 'dynamic import() call' },
+    { re: /\brequire\s*\(\s*['"](fs|node:fs|os|net|http|https|dgram|cluster|vm|worker_threads)['"]\s*\)/, label: 'raw Node core module import' },
+    { re: /\bimport\s+.*['"](fs|node:fs|child_process|os|net|http|https|vm|worker_threads)['"]/, label: 'raw ES import of restricted Node module' },
   ];
   const badHits = forbiddenPatterns.filter((p) => p.re.test(code)).map((p) => p.label);
   checks.push({
@@ -805,7 +864,7 @@ export function getActiveSkillConfigByName(
 }
 
 export async function startSkillPipeline(
-  ai: GoogleGenAI,
+  ai: GoogleGenAI | null,
   rootDir: string,
   params: {
     goal: string;
@@ -836,11 +895,28 @@ export async function startSkillPipeline(
     updatedAt: now,
   };
   runsStore.set(id, run);
+  if (runsStore.size > 25) {
+    const oldestKey = runsStore.keys().next().value;
+    if (oldestKey) runsStore.delete(oldestKey);
+  }
+
+  orbStateController.handleEvent({
+    type: 'skill:creation-started',
+    operationId: id,
+    label: `Forging: ${run.goal.slice(0, 56)}`,
+    detail: 'Stages 1–2: Understanding & inspecting skill registry',
+  });
 
   try {
     // STAGE 1 & STAGE 2: Local inspection + unified Stages 1/3/4 structured engineering plan
     updateStage(run, 1, 'running', 'Analyzing goal, inputs, outputs, and capabilities...');
     updateStage(run, 2, 'running', 'Inspecting active/staged skills, package.json, and conventions...');
+    orbStateController.handleEvent({
+      type: 'skill:planning',
+      operationId: id,
+      label: `Planning Skill`,
+      detail: 'Stages 1–4: Researching & creating implementation plan',
+    });
 
     const installedPkgDeps = readPackageJsonDeps(rootDir);
     const activeSlugs = listDirectoriesSafe(activeRoot);
@@ -925,7 +1001,7 @@ export async function startSkillPipeline(
       config: { responseMimeType: 'application/json', responseSchema: unifiedPlanSchema },
     });
 
-    const p = JSON.parse((planRes.text || '{}').trim()) as {
+    const p = safeParseAiJson<{
       purpose: string;
       capabilities: string[];
       expectedInputs: string;
@@ -941,14 +1017,23 @@ export async function startSkillPipeline(
       codeOutline: string;
       testingStrategy: string;
       securityConsiderations: string[];
-    };
+    }>(planRes.text, {} as never);
+    if (!p.purpose && !p.skillName) {
+      throw new Error('AI planner returned malformed Stage 1-4 JSON.');
+    }
 
     updateStage(
       run,
       1,
       'completed',
       p.purpose || 'Analyzed purpose, inputs, and outputs.',
-      `Capabilities: ${(p.capabilities || []).join('; ')}`,
+      [
+        `Purpose: ${p.purpose || 'N/A'}`,
+        `Capabilities: ${(p.capabilities || []).join('; ') || 'N/A'}`,
+        `Expected Inputs: ${p.expectedInputs || 'N/A'}`,
+        `Expected Outputs: ${p.expectedOutputs || 'N/A'}`,
+        `Confined Sandbox FS Needed: ${p.needsFilesystemSandbox ? 'Yes' : 'No (pure ES2022 compute)'}`,
+      ].join('\n'),
     );
 
     const depCandidates: DependencyCandidate[] = [];
@@ -1045,29 +1130,56 @@ export async function startSkillPipeline(
       4,
       'completed',
       `Prepared plan for "${run.plan.skillName}" (${run.plan.filesToCreate.length} staged files, ${run.plan.dependencies.length} deps).`,
-      `Staging target: skills-staging/${run.plan.slug}/ -> Active target: skills-active/${run.plan.slug}/`,
+      [
+        `Architecture: ${run.plan.architecture}`,
+        `Reuse Check: ${run.plan.reuseOrExtend}`,
+        `Staged Files: ${run.plan.filesToCreate.join(', ')}`,
+        `Code Outline: ${run.plan.codeOutline}`,
+        `Testing Strategy: ${run.plan.testingStrategy}`,
+        `Staging Target: skills-staging/${run.plan.slug}/ -> Active Target: skills-active/${run.plan.slug}/`,
+      ].join('\n'),
     );
 
     // STAGE 5: Mandatory Approval Gate
     run.status = 'awaiting_plan_approval';
+    const pendingDepNames = run.plan.dependencies
+      .filter((d) => d.status === 'missing_requires_approval')
+      .map((d) => `${d.name}@${d.version}`);
     updateStage(
       run,
       5,
       'awaiting_approval',
       'Waiting for your permission to proceed with dependencies, staging files, and sandbox tests.',
+      [
+        `Plan: ${run.plan.skillName} (skills-staging/${run.plan.slug}/)`,
+        `Permissions requested: ${run.plan.permissions.map((perm) => `${perm.label}${perm.required ? ' [required]' : ''}`).join(', ')}`,
+        `External dependencies needing approval: ${pendingDepNames.length > 0 ? pendingDepNames.join(', ') : 'None (zero new installs)'}`,
+      ].join('\n'),
     );
+
+    // Release active Gold forging pulse cleanly while waiting on human Stage 5 review
+    orbStateController.handleEvent({
+      type: 'skill:completed',
+      operationId: id,
+      detail: 'Paused at Stage 5 Approval Gate',
+    });
 
     return run;
   } catch (err) {
     run.status = 'failed';
     run.error = err instanceof Error ? err.message : 'Pipeline initialization failed.';
     updateStage(run, run.currentStage, 'failed', run.error);
+    orbStateController.handleEvent({
+      type: 'skill:failed',
+      operationId: id,
+      error: run.error,
+    });
     return run;
   }
 }
 
 async function generateImplementationPlan(
-  ai: GoogleGenAI,
+  ai: GoogleGenAI | null,
   input: {
     goal: string;
     understood: {
@@ -1128,7 +1240,7 @@ async function generateImplementationPlan(
     config: { responseMimeType: 'application/json', responseSchema: planSchema },
   });
 
-  const drafted = JSON.parse((res.text || '{}').trim()) as {
+  const drafted = safeParseAiJson<{
     skillName: string;
     summary: string;
     architecture: string;
@@ -1136,7 +1248,10 @@ async function generateImplementationPlan(
     codeOutline: string;
     testingStrategy: string;
     securityConsiderations: string[];
-  };
+  }>(res.text, {} as never);
+  if (!drafted.skillName && !drafted.summary) {
+    throw new Error('AI planner returned malformed Stage 4 implementation plan.');
+  }
 
   const skillName = (drafted.skillName || 'Engineered Skill').slice(0, 80);
   const slug = slugify(skillName);
@@ -1188,7 +1303,7 @@ async function generateImplementationPlan(
 }
 
 export async function reviseSkillPlan(
-  ai: GoogleGenAI,
+  ai: GoogleGenAI | null,
   rootDir: string,
   runId: string,
   feedback: {
@@ -1207,71 +1322,98 @@ export async function reviseSkillPlan(
 
   updateStage(run, 4, 'running', 'Revising plan & researching alternatives per your feedback...');
   run.status = 'running';
+  orbStateController.handleEvent({
+    type: 'skill:planning',
+    operationId: run.id,
+    label: `Revising Plan: ${run.plan.skillName}`,
+    detail: feedback.modificationNotes || 'Updating implementation plan & permissions',
+  });
 
-  // If dependencies were rejected, search/replace with alternatives or pure JS
-  const updatedDeps: DependencyCandidate[] = [];
-  for (const dep of run.plan.dependencies) {
-    if (rejectedSet.has(dep.name)) {
-      updatedDeps.push({
-        ...dep,
-        status: 'replaced',
-        reason: 'Rejected by user; replaced with zero-dependency ES2022 implementation.',
-      });
-    } else {
-      updatedDeps.push(dep);
+  try {
+    // If dependencies were rejected, search/replace with alternatives or pure JS
+    const updatedDeps: DependencyCandidate[] = [];
+    for (const dep of run.plan.dependencies) {
+      if (rejectedSet.has(dep.name)) {
+        updatedDeps.push({
+          ...dep,
+          status: 'replaced',
+          reason: 'Rejected by user; replaced with zero-dependency ES2022 implementation.',
+        });
+      } else {
+        updatedDeps.push(dep);
+      }
     }
-  }
 
-  // Ask Gemini if an alternative package or pure-JS approach is best
-  if (rejectedSet.size > 0 || feedback.modificationNotes) {
-    const newPlan = await generateImplementationPlan(ai, {
-      goal: run.goal,
-      understood: {
-        purpose: run.plan.summary,
-        capabilities: [run.plan.architecture],
-        expectedInputs: run.plan.expectedInputs,
-        expectedOutputs: run.plan.expectedOutputs,
+    // Ask Gemini if an alternative package or pure-JS approach is best
+    if (rejectedSet.size > 0 || feedback.modificationNotes) {
+      const newPlan = await generateImplementationPlan(ai, {
+        goal: run.goal,
+        understood: {
+          purpose: run.plan.summary,
+          capabilities: [run.plan.architecture],
+          expectedInputs: run.plan.expectedInputs,
+          expectedOutputs: run.plan.expectedOutputs,
+          needsFilesystemSandbox:
+            run.plan.permissions.some((p) => p.key === 'sandbox_fs') &&
+            !restrictedSet.has('sandbox_fs'),
+        },
+        inspectionSummary: run.inspectionSummary,
+        researchSummary: run.researchSummary,
+        depCandidates: updatedDeps.filter((d) => d.status !== 'replaced'),
         needsFilesystemSandbox:
           run.plan.permissions.some((p) => p.key === 'sandbox_fs') &&
           !restrictedSet.has('sandbox_fs'),
-      },
-      inspectionSummary: run.inspectionSummary,
-      researchSummary: run.researchSummary,
-      depCandidates: updatedDeps.filter((d) => d.status !== 'replaced'),
-      needsFilesystemSandbox:
-        run.plan.permissions.some((p) => p.key === 'sandbox_fs') &&
-        !restrictedSet.has('sandbox_fs'),
-      modificationFeedback: feedback.modificationNotes,
-      rejectedDeps: Array.from(rejectedSet),
+        modificationFeedback: feedback.modificationNotes,
+        rejectedDeps: Array.from(rejectedSet),
+      });
+
+      // Apply permission restrictions explicitly
+      newPlan.permissions = newPlan.permissions.map((p) => ({
+        ...p,
+        granted: restrictedSet.has(p.key) ? false : p.granted,
+      }));
+      run.plan = newPlan;
+    } else {
+      run.plan.permissions = run.plan.permissions.map((p) => ({
+        ...p,
+        granted: restrictedSet.has(p.key) ? false : p.granted,
+      }));
+    }
+
+    updateStage(
+      run,
+      4,
+      'completed',
+      `Revised plan for "${run.plan.skillName}" honoring your feedback.`,
+      [
+        feedback.modificationNotes ? `User Feedback: ${feedback.modificationNotes}` : 'Applied permission/dependency updates.',
+        `Architecture: ${run.plan.architecture}`,
+        `Staged Files: ${run.plan.filesToCreate.join(', ')}`,
+        `Code Outline: ${run.plan.codeOutline}`,
+      ].join('\n'),
+    );
+    run.status = 'awaiting_plan_approval';
+    updateStage(
+      run,
+      5,
+      'awaiting_approval',
+      'Updated plan ready. Review changes and approve to begin execution.',
+      `Plan updated for ${run.plan.skillName}. Permissions: ${run.plan.permissions.map((p) => `${p.label}=${p.granted ? 'granted' : 'restricted'}`).join(', ')}`,
+    );
+    orbStateController.handleEvent({
+      type: 'skill:completed',
+      operationId: run.id,
+      detail: 'Revised plan awaiting Stage 5 approval',
     });
-
-    // Apply permission restrictions explicitly
-    newPlan.permissions = newPlan.permissions.map((p) => ({
-      ...p,
-      granted: restrictedSet.has(p.key) ? false : p.granted,
-    }));
-    run.plan = newPlan;
-  } else {
-    run.plan.permissions = run.plan.permissions.map((p) => ({
-      ...p,
-      granted: restrictedSet.has(p.key) ? false : p.granted,
-    }));
+    return run;
+  } catch (err) {
+    orbStateController.handleEvent({
+      type: 'skill:failed',
+      operationId: run.id,
+      error: err instanceof Error ? err.message : 'Skill plan revision failed',
+    });
+    throw err;
   }
-
-  updateStage(
-    run,
-    4,
-    'completed',
-    `Revised plan for "${run.plan.skillName}" honoring your feedback.`,
-  );
-  run.status = 'awaiting_plan_approval';
-  updateStage(
-    run,
-    5,
-    'awaiting_approval',
-    'Updated plan ready. Review changes and approve to begin execution.',
-  );
-  return run;
 }
 
 export function rejectSkillPlan(runId: string, reason?: string): PipelineRun {
@@ -1283,11 +1425,16 @@ export function rejectSkillPlan(runId: string, reason?: string): PipelineRun {
   for (let s = 6; s <= 12; s++) {
     updateStage(run, s, 'skipped', 'Skipped after plan rejection.');
   }
+  orbStateController.handleEvent({
+    type: 'skill:completed',
+    operationId: run.id,
+    detail: 'Plan rejected by user',
+  });
   return run;
 }
 
 export async function executeApprovedPipeline(
-  ai: GoogleGenAI,
+  ai: GoogleGenAI | null,
   rootDir: string,
   runId: string,
   decision: {
@@ -1319,21 +1466,42 @@ export async function executeApprovedPipeline(
 
   const approvedSet = new Set(decision.approvedDependencies || []);
   run.status = 'running';
-  updateStage(run, 5, 'completed', 'User approved implementation plan & permissions.');
+  updateStage(
+    run,
+    5,
+    'completed',
+    'User approved implementation plan & permissions.',
+    [
+      `Approved dependencies: ${approvedSet.size > 0 ? Array.from(approvedSet).join(', ') : 'None requested'}`,
+      `Granted permissions: ${run.plan.permissions.filter((p) => p.granted).map((p) => p.key).join(', ') || 'none'}`,
+      restrictedSet.size > 0 ? `Restricted permissions: ${Array.from(restrictedSet).join(', ')}` : 'No permissions restricted.',
+    ].join('\n'),
+  );
 
   const { stagingRoot, activeRoot, sandboxRoot } = getPipelineDirs(rootDir);
 
   try {
     // STAGE 6: Resolve and install dependencies
     updateStage(run, 6, 'running', 'Checking installed packages and resolving dependencies...');
+    orbStateController.handleEvent({
+      type: 'skill:installing',
+      operationId: run.id,
+      label: `Forging: ${run.plan.skillName}`,
+      detail: 'Stage 6: Resolving & verifying dependencies',
+    });
     const installedPkgDeps = readPackageJsonDeps(rootDir);
     const activeApprovedDeps: string[] = [];
+    const depLogs: string[] = [];
 
     for (const dep of run.plan.dependencies) {
-      if (dep.status === 'replaced' || dep.status === 'rejected') continue;
+      if (dep.status === 'replaced' || dep.status === 'rejected') {
+        depLogs.push(`${dep.name}: ${dep.status} (${dep.reason || 'skipped'})`);
+        continue;
+      }
       if (installedPkgDeps[dep.name] && fs.existsSync(path.join(rootDir, 'node_modules', ...dep.name.split('/')))) {
         dep.status = 'already_installed';
         activeApprovedDeps.push(dep.name);
+        depLogs.push(`${dep.name}@${installedPkgDeps[dep.name]}: already installed in node_modules (reused)`);
         continue;
       }
       if (!approvedSet.has(dep.name)) {
@@ -1343,7 +1511,13 @@ export async function executeApprovedPipeline(
           6,
           'awaiting_approval',
           `Dependency "${dep.name}" requires explicit installation approval before download.`,
+          `Pending approval for: ${dep.installCommand} (${dep.sourceUrl})`,
         );
+        orbStateController.handleEvent({
+          type: 'skill:completed',
+          operationId: run.id,
+          detail: `Paused for dependency approval (${dep.name})`,
+        });
         return run;
       }
       if (!NPM_PKG_REGEX.test(dep.name)) {
@@ -1361,6 +1535,7 @@ export async function executeApprovedPipeline(
       }
       dep.status = 'installed';
       activeApprovedDeps.push(dep.name);
+      depLogs.push(`${pkgSpec}: installed via npm and verified in node_modules`);
     }
 
     updateStage(
@@ -1370,10 +1545,17 @@ export async function executeApprovedPipeline(
       activeApprovedDeps.length > 0
         ? `Verified dependencies ready: ${activeApprovedDeps.join(', ')}`
         : 'Zero external dependencies required; pure ES2022 runtime verified.',
+      depLogs.length > 0 ? depLogs.join('\n') : 'Pure Node ES2022 built-ins only; no npm downloads executed.',
     );
 
     // STAGE 7: Generate skill files and code in staging directory
     updateStage(run, 7, 'running', `Generating skill files in skills-staging/${run.plan.slug}/...`);
+    orbStateController.handleEvent({
+      type: 'skill:generating',
+      operationId: run.id,
+      label: `Forging: ${run.plan.skillName}`,
+      detail: 'Stage 7: Generating skill files & code',
+    });
     const stagingDir = resolveInside(stagingRoot, run.plan.slug);
     run.stagingDir = `skills-staging/${run.plan.slug}`;
 
@@ -1386,6 +1568,15 @@ export async function executeApprovedPipeline(
       7,
       'completed',
       `Generated SKILL.md, index.mjs, skill.config.json, README.md, and tests.json in ${run.stagingDir}.`,
+      [
+        `Staging Directory: ${run.stagingDir}/`,
+        `SKILL.md: ${artifacts.skillMd.length} chars`,
+        `index.mjs: ${artifacts.code.length} chars`,
+        `skill.config.json: ${artifacts.configJson.length} chars`,
+        `README.md: ${artifacts.readmeMd.length} chars`,
+        `tests.json: ${artifacts.tests.length} test case(s) (${artifacts.testsJson.length} chars)`,
+        `Sample sandbox files seeded: ${artifacts.sampleFiles.length}`,
+      ].join('\n'),
     );
 
     // STAGES 8 -> 9 -> 10 with STAGE 11 Self-Repair Loop (Maximum 10 failed attempts)
@@ -1405,18 +1596,35 @@ export async function executeApprovedPipeline(
       const secReview = runStaticSecurityInspection(artifacts, run.plan);
       run.securityChecks = secReview.checks;
 
+      const secSummaryLines = secReview.checks
+        .map((c) => `${c.passed ? '[PASS]' : '[FAIL]'} ${c.check}: ${c.detail}`)
+        .join('\n');
+
       if (!secReview.passed) {
         const failedChecks = secReview.checks
           .filter((c) => !c.passed)
           .map((c) => `${c.check}: ${c.detail}`)
           .join('; ');
-        updateStage(run, 8, 'failed', failedChecks);
+        updateStage(run, 8, 'failed', failedChecks, secSummaryLines);
 
         if (attempt >= run.maxRepairAttempts) {
           run.status = 'failed';
           run.error = `Stopped after ${run.maxRepairAttempts} failed repair attempts. Last failure at Stage 8: ${failedChecks}`;
-          updateStage(run, 11, 'failed', `Exhausted ${run.maxRepairAttempts}/10 repair attempts.`);
+          updateStage(
+            run,
+            11,
+            'failed',
+            `Exhausted ${run.maxRepairAttempts}/10 repair attempts.`,
+            run.repairAttempts
+              .map((r) => `Attempt #${r.attempt} (Stage ${r.stageFailed}): ${r.errorMessage} -> ${r.fixApplied}`)
+              .join('\n'),
+          );
           updateStage(run, 12, 'skipped', 'Activation blocked because verification failed.');
+          orbStateController.handleEvent({
+            type: 'skill:failed',
+            operationId: run.id,
+            error: run.error,
+          });
           return run;
         }
 
@@ -1439,20 +1647,40 @@ export async function executeApprovedPipeline(
         8,
         'completed',
         `All ${secReview.checks.length} security & code checks passed.`,
+        secSummaryLines,
       );
 
       // STAGE 9: Integrate into AI skill registry (in staging)
       updateStage(run, 9, 'running', 'Integrating staged skill into registry & discovery engine...');
+      orbStateController.handleEvent({
+        type: 'skill:installing',
+        operationId: run.id,
+        label: `Forging: ${run.plan.skillName}`,
+        detail: 'Stage 9: Integrating into skill registry',
+      });
       const regCheck = verifyRegistryBundle(stagingDir);
       if (!regCheck.ok) {
         const errMsg = regCheck.error || 'Registry integration failed.';
-        updateStage(run, 9, 'failed', errMsg);
+        updateStage(run, 9, 'failed', errMsg, `Failed registry validation in ${run.stagingDir}: ${errMsg}`);
 
         if (attempt >= run.maxRepairAttempts) {
           run.status = 'failed';
           run.error = `Stopped after ${run.maxRepairAttempts} failed repair attempts. Last failure at Stage 9: ${errMsg}`;
-          updateStage(run, 11, 'failed', `Exhausted ${run.maxRepairAttempts}/10 repair attempts.`);
+          updateStage(
+            run,
+            11,
+            'failed',
+            `Exhausted ${run.maxRepairAttempts}/10 repair attempts.`,
+            run.repairAttempts
+              .map((r) => `Attempt #${r.attempt} (Stage ${r.stageFailed}): ${r.errorMessage} -> ${r.fixApplied}`)
+              .join('\n'),
+          );
           updateStage(run, 12, 'skipped', 'Activation blocked because integration failed.');
+          orbStateController.handleEvent({
+            type: 'skill:failed',
+            operationId: run.id,
+            error: run.error,
+          });
           return run;
         }
 
@@ -1474,6 +1702,13 @@ export async function executeApprovedPipeline(
         9,
         'completed',
         `Discovered SKILL.md, parameters schema, and module for "${regCheck.skillName}" in staging.`,
+        [
+          `Verified bundle directory: ${run.stagingDir}/`,
+          `SKILL.md frontmatter: valid`,
+          `skill.config.json schema: valid`,
+          `tests.json suite: valid (${artifacts.tests.length} test(s))`,
+          `Parameters schema: ${artifacts.parametersJson}`,
+        ].join('\n'),
       );
 
       // STAGE 10: Run skill inside isolated sandbox
@@ -1483,6 +1718,12 @@ export async function executeApprovedPipeline(
         'running',
         `Executing ${artifacts.tests.length} test(s) inside isolated sandbox workspace...`,
       );
+      orbStateController.handleEvent({
+        type: 'skill:testing',
+        operationId: run.id,
+        label: `Forging: ${run.plan.skillName}`,
+        detail: `Stage 10: Sandbox testing (${artifacts.tests.length} tests)`,
+      });
       const testResults: SandboxTestCaseResult[] = [];
       const testFailures: string[] = [];
 
@@ -1550,12 +1791,22 @@ export async function executeApprovedPipeline(
 
       run.sandboxResults = testResults;
 
+      const sandboxDetails = testResults
+        .map(
+          (r) =>
+            `${r.passed ? '[PASS]' : '[FAIL]'} ${r.label} (${r.durationMs}ms)${
+              r.error ? ` — ${r.error}` : ''
+            }`,
+        )
+        .join('\n');
+
       if (testFailures.length > 0) {
         updateStage(
           run,
           10,
           'failed',
           `${testResults.filter((r) => r.passed).length}/${testResults.length} passed: ${testFailures[0]}`,
+          sandboxDetails,
         );
 
         if (attempt >= run.maxRepairAttempts) {
@@ -1566,8 +1817,16 @@ export async function executeApprovedPipeline(
             11,
             'failed',
             `Stopped after ${run.maxRepairAttempts}/${run.maxRepairAttempts} failed attempts.`,
+            run.repairAttempts
+              .map((r) => `Attempt #${r.attempt} (Stage ${r.stageFailed}): ${r.errorMessage} -> ${r.fixApplied}`)
+              .join('\n'),
           );
           updateStage(run, 12, 'skipped', 'Activation blocked because sandbox tests did not pass.');
+          orbStateController.handleEvent({
+            type: 'skill:failed',
+            operationId: run.id,
+            error: run.error,
+          });
           return run;
         }
 
@@ -1591,6 +1850,7 @@ export async function executeApprovedPipeline(
         10,
         'completed',
         `All ${testResults.length}/${testResults.length} sandbox tests passed cleanly.`,
+        sandboxDetails,
       );
       if (run.repairAttempts.length > 0) {
         run.repairAttempts[run.repairAttempts.length - 1].passedAfterFix = true;
@@ -1599,9 +1859,21 @@ export async function executeApprovedPipeline(
           11,
           'completed',
           `Self-repair succeeded after ${run.repairAttempts.length} attempt(s).`,
+          run.repairAttempts
+            .map(
+              (r) =>
+                `Attempt #${r.attempt} (Stage ${r.stageFailed}): ${r.rootCauseAnalysis} | Fix: ${r.fixApplied} | Verified: ${r.passedAfterFix ? 'Yes' : 'Retrying'}`,
+            )
+            .join('\n'),
         );
       } else {
-        updateStage(run, 11, 'completed', 'Passed on first run (0 repair attempts needed).');
+        updateStage(
+          run,
+          11,
+          'completed',
+          'Passed on first run (0 repair attempts needed).',
+          'All Stage 8 security checks, Stage 9 registry checks, and Stage 10 sandbox tests passed on initial generation.',
+        );
       }
       passedAll = true;
       break;
@@ -1610,11 +1882,22 @@ export async function executeApprovedPipeline(
     if (!passedAll) {
       run.status = 'failed';
       run.error = `Exceeded ${run.maxRepairAttempts} self-repair attempts.`;
+      orbStateController.handleEvent({
+        type: 'skill:failed',
+        operationId: run.id,
+        error: run.error,
+      });
       return run;
     }
 
     // STAGE 12: Final validation, activation (staging -> active), and completion report
     updateStage(run, 12, 'running', 'Promoting validated skill from staging to skills-active/...');
+    orbStateController.handleEvent({
+      type: 'skill:testing',
+      operationId: run.id,
+      label: `Activating: ${run.plan.skillName}`,
+      detail: 'Stage 12: Final validation & promotion',
+    });
     const activeDir = resolveInside(activeRoot, run.plan.slug);
     fs.rmSync(activeDir, { recursive: true, force: true });
     fs.cpSync(stagingDir, activeDir, { recursive: true });
@@ -1681,6 +1964,7 @@ export async function executeApprovedPipeline(
       `Dependencies: ${activeApprovedDeps.length > 0 ? activeApprovedDeps.join(', ') : 'Zero external deps (pure ES2022)'}`,
       `Permissions granted: ${grantedPerms.join(', ')}`,
       `Verification: ${passedCount}/${totalTests} isolated sandbox tests passed (${run.repairAttempts.length} self-repair cycles)`,
+      `Promoted active smoke test: passed in ${smokeExec.durationMs}ms`,
       `Registry status: Discovered, active, and immediately callable in Chat & Live Voice.`,
     ].join('\n');
 
@@ -1692,17 +1976,27 @@ export async function executeApprovedPipeline(
       run.completionReport,
     );
     run.status = 'completed';
+    orbStateController.handleEvent({
+      type: 'skill:completed',
+      operationId: run.id,
+      detail: `Activated ${run.plan.skillName}`,
+    });
     return run;
   } catch (err) {
     run.status = 'failed';
     run.error = err instanceof Error ? err.message : 'Pipeline execution failed.';
     updateStage(run, run.currentStage, 'failed', run.error);
+    orbStateController.handleEvent({
+      type: 'skill:failed',
+      operationId: run.id,
+      error: run.error,
+    });
     return run;
   }
 }
 
 async function generateSkillArtifacts(
-  ai: GoogleGenAI,
+  ai: GoogleGenAI | null,
   goal: string,
   plan: SkillImplementationPlan,
   approvedDeps: string[],
@@ -1796,7 +2090,7 @@ async function generateSkillArtifacts(
     config: { responseMimeType: 'application/json', responseSchema: schema },
   });
 
-  const raw = JSON.parse((res.text || '{}').trim()) as {
+  const raw = safeParseAiJson<{
     description: string;
     instruction: string;
     skillMdBody: string;
@@ -1804,7 +2098,10 @@ async function generateSkillArtifacts(
     code: string;
     sampleFiles: SampleSandboxFile[];
     tests: SkillTestCase[];
-  };
+  }>(res.text, {} as never);
+  if (!raw.code) {
+    throw new Error('AI code generator returned malformed Stage 7 artifacts.');
+  }
 
   const parametersJson = JSON.stringify(buildParametersSchema(raw.parameters || []));
   const skillMd = `---\nname: ${plan.slug}\ndescription: ${raw.description || plan.summary}\n---\n\n# ${plan.skillName}\n\n${raw.skillMdBody || raw.instruction}\n`;
@@ -1853,7 +2150,7 @@ async function generateSkillArtifacts(
 }
 
 async function runSelfRepairAttempt(
-  ai: GoogleGenAI,
+  ai: GoogleGenAI | null,
   run: PipelineRun,
   ctx: {
     attempt: number;
@@ -1869,6 +2166,7 @@ async function runSelfRepairAttempt(
     11,
     'running',
     `Self-repair attempt ${ctx.attempt}/${run.maxRepairAttempts}: diagnosing Stage ${ctx.stageFailed} failure...`,
+    `Stage ${ctx.stageFailed} Failure:\n${ctx.errorMessage}`,
   );
 
   const hasFs = ctx.plan.permissions.some((p) => p.key === 'sandbox_fs' && p.granted);
@@ -1925,13 +2223,16 @@ async function runSelfRepairAttempt(
     config: { responseMimeType: 'application/json', responseSchema: repairSchema },
   });
 
-  const fixed = JSON.parse((res.text || '{}').trim()) as {
+  const fixed = safeParseAiJson<{
     rootCauseAnalysis: string;
     fixApplied: string;
     code: string;
     sampleFiles: SampleSandboxFile[];
     tests: SkillTestCase[];
-  };
+  }>(res.text, {} as never);
+  if (!fixed.code && !fixed.fixApplied) {
+    throw new Error('AI self-repair returned malformed response.');
+  }
 
   run.repairAttempts.push({
     attempt: ctx.attempt,

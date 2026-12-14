@@ -125,6 +125,26 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidDesktopTask(data, userId) {
+      return data.keys().hasAll(['ownerId', 'goal', 'status', 'phase', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'goal', 'status', 'phase', 'activeApp', 'activeWindowTitle', 'stepsSummary', 'recoverySummary', 'outcomeSummary', 'error', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.goal is string && data.goal.size() >= 1 && data.goal.size() <= 500
+        && data.status in ['running', 'awaiting_approval', 'paused', 'completed', 'failed', 'aborted']
+        && data.phase in ['idle', 'observe', 'understand', 'plan', 'await_approval', 'act', 'verify', 'recover', 'completed', 'paused', 'aborted', 'failed']
+        && (!('activeApp' in data) || (data.activeApp is string && data.activeApp.size() <= 120))
+        && (!('activeWindowTitle' in data) || (data.activeWindowTitle is string && data.activeWindowTitle.size() <= 240))
+        && (!('stepsSummary' in data) || (data.stepsSummary is string && data.stepsSummary.size() <= 4000))
+        && (!('recoverySummary' in data) || (data.recoverySummary is string && data.recoverySummary.size() <= 2000))
+        && (!('outcomeSummary' in data) || (data.outcomeSummary is string && data.outcomeSummary.size() <= 1000))
+        && (!('error' in data) || (data.error is string && data.error.size() <= 1000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId) && existing().uid == request.auth.uid;
@@ -232,6 +252,28 @@ service cloud.firestore {
           && incoming().createdAt == request.time;
         allow update: if false;
         allow delete: if isOwner(userId) && isValidId(messageId) && existing().ownerId == request.auth.uid && userAnchorExists(userId);
+      }
+
+      match /desktopTasks/{desktopTaskId} {
+        allow get: if isOwner(userId) && isValidId(desktopTaskId) && existing().ownerId == request.auth.uid && userAnchorExists(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(desktopTaskId)
+          && isValidDesktopTask(incoming(), userId)
+          && userAnchorExists(userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(desktopTaskId)
+          && isValidDesktopTask(incoming(), userId)
+          && userAnchorExists(userId)
+          && existing().status != 'completed'
+          && existing().status != 'aborted'
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'phase', 'activeApp', 'activeWindowTitle', 'stepsSummary', 'recoverySummary', 'outcomeSummary', 'error', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(desktopTaskId) && existing().ownerId == request.auth.uid && userAnchorExists(userId);
       }
     }
   }
