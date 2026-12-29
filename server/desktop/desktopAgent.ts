@@ -1,5 +1,13 @@
 import { EventEmitter } from 'node:events';
+import path from 'node:path';
 import { GoogleGenAI, Type } from '@google/genai';
+import {
+  checkpointStepFinish,
+  checkpointStepStart,
+  checkpointTaskFinish,
+  checkpointTaskStart,
+} from './restartRecovery';
+import { classifyResponsiveness } from './freezeRecovery';
 import {
   classifyTaskComplexity,
   generateUnifiedContent,
@@ -1204,6 +1212,10 @@ export function startAutonomousDesktopTask(
   desktopTasksStore.set(task.id, task);
   pruneDesktopTasksStore();
   activeTaskId = task.id;
+  checkpointTaskStart(
+    process.env.JARVIS_DATA_DIR ? path.resolve(process.env.JARVIS_DATA_DIR) : process.cwd(),
+    { taskId: task.id, goal: task.goal },
+  );
   orbStateController.handleEvent({
     type: 'desktop:action-started',
     operationId: task.id,
@@ -1218,6 +1230,11 @@ export function startAutonomousDesktopTask(
     task.phase = stopped ? 'aborted' : 'failed';
     task.error = err instanceof Error ? err.message : String(err);
     task.updatedAt = new Date().toISOString();
+    checkpointTaskFinish(
+      process.env.JARVIS_DATA_DIR ? path.resolve(process.env.JARVIS_DATA_DIR) : process.cwd(),
+      task.id,
+      stopped ? 'paused' : 'failed',
+    );
     orbStateController.handleEvent(
       stopped
         ? { type: 'desktop:action-cancelled', operationId: task.id, reason: task.error }
@@ -1335,6 +1352,11 @@ async function runAgentLoop(ai: GoogleGenAI | null, task: DesktopTaskRecord): Pr
         });
       }
       task.updatedAt = new Date().toISOString();
+      checkpointTaskFinish(
+        process.env.JARVIS_DATA_DIR ? path.resolve(process.env.JARVIS_DATA_DIR) : process.cwd(),
+        task.id,
+        task.status === 'completed' ? 'completed' : 'failed',
+      );
       emitStatusUpdate(task, next.summary);
       return;
     }
@@ -1425,6 +1447,15 @@ async function runAgentLoop(ai: GoogleGenAI | null, task: DesktopTaskRecord): Pr
         await waitWhilePaused(task);
         task.phase = 'act';
         task.updatedAt = new Date().toISOString();
+        checkpointStepStart(
+          process.env.JARVIS_DATA_DIR ? path.resolve(process.env.JARVIS_DATA_DIR) : process.cwd(),
+          task.id,
+          {
+            stepId: step.id,
+            idempotencyKey: `${next.actionType}:${next.elementId || next.targetAppOrUrl || step.index}`,
+            description: step.title,
+          },
+        );
         orbStateController.handleEvent({
           type: 'desktop:action-progress',
           operationId: task.id,
@@ -1689,6 +1720,13 @@ async function runAgentLoop(ai: GoogleGenAI | null, task: DesktopTaskRecord): Pr
         step.status = 'completed';
         step.verificationSummary = verifyMsg;
         step.completedAt = new Date().toISOString();
+        checkpointStepFinish(
+          process.env.JARVIS_DATA_DIR ? path.resolve(process.env.JARVIS_DATA_DIR) : process.cwd(),
+          task.id,
+          step.id,
+          'completed',
+          verifyMsg,
+        );
         stepSucceeded = true;
         emitStatusUpdate(task);
         break;
@@ -1703,6 +1741,13 @@ async function runAgentLoop(ai: GoogleGenAI | null, task: DesktopTaskRecord): Pr
           activeWindow: snapshot?.activeWindow,
           expectedWindowTitle: next.expectedWindowTitle,
         });
+        if (failureKind === 'application_not_responding') {
+          const respDiag = classifyResponsiveness({
+            windows: snapshot?.windows || [],
+            targetWindowTitle: next.expectedWindowTitle || snapshot?.activeWindow?.title,
+          });
+          lastError = `${lastError} [${respDiag.kind}: ${respDiag.recommendedStrategy}${respDiag.hasUnsavedWorkRisk ? ', unsaved work risk' : ''}]`;
+        }
         const activeBlocker = detectBlockingDialog(snapshot);
         const recovery = await runUltronRecovery({
           stepId: step.id,
@@ -1732,10 +1777,22 @@ async function runAgentLoop(ai: GoogleGenAI | null, task: DesktopTaskRecord): Pr
       step.status = 'failed';
       step.error = lastError;
       step.completedAt = new Date().toISOString();
+      checkpointStepFinish(
+        process.env.JARVIS_DATA_DIR ? path.resolve(process.env.JARVIS_DATA_DIR) : process.cwd(),
+        task.id,
+        step.id,
+        'failed',
+        lastError,
+      );
       task.status = 'failed';
       task.phase = 'failed';
       task.error = `Step "${step.title}" failed after recovery check: ${lastError}`;
       task.updatedAt = new Date().toISOString();
+      checkpointTaskFinish(
+        process.env.JARVIS_DATA_DIR ? path.resolve(process.env.JARVIS_DATA_DIR) : process.cwd(),
+        task.id,
+        'failed',
+      );
       orbStateController.handleEvent({
         type: 'desktop:action-failed',
         operationId: task.id,
@@ -1746,16 +1803,21 @@ async function runAgentLoop(ai: GoogleGenAI | null, task: DesktopTaskRecord): Pr
     }
   }
 
-  task.status = 'completed';
-  task.phase = 'completed';
-  task.outcomeSummary = `Reached maximum autonomous step horizon (${MAX_AGENT_STEPS} steps).`;
+  task.status = 'failed';
+  task.phase = 'failed';
+  task.error = `Reached maximum autonomous step horizon (${MAX_AGENT_STEPS} steps) without verified completion.`;
   task.updatedAt = new Date().toISOString();
+  checkpointTaskFinish(
+    process.env.JARVIS_DATA_DIR ? path.resolve(process.env.JARVIS_DATA_DIR) : process.cwd(),
+    task.id,
+    'failed',
+  );
   orbStateController.handleEvent({
-    type: 'desktop:action-completed',
+    type: 'desktop:action-failed',
     operationId: task.id,
-    detail: task.outcomeSummary,
+    error: task.error,
   });
-  emitStatusUpdate(task, task.outcomeSummary);
+  emitStatusUpdate(task, task.error);
 }
 
 export function listDesktopTasks(): DesktopTaskRecord[] {

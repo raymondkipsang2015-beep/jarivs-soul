@@ -43,6 +43,7 @@ let orbStreamAbort = null;
 let tray = null;
 let bridgeHeartbeatTimer = null;
 let localSettingsLoaded = false;
+let rendererCrashTimestamps = [];
 
 const ORB_MENU_WIDTH = 256;
 const ORB_MENU_HEIGHT = 408;
@@ -738,9 +739,49 @@ function createWindow() {
     }
   });
   mainWindow.webContents.on('render-process-gone', (_e, details) => {
-    if (!isQuitting && details.reason !== 'clean-exit') {
+    const now = Date.now();
+    rendererCrashTimestamps = rendererCrashTimestamps.filter((t) => now - t < 60_000);
+    rendererCrashTimestamps.push(now);
+    const shouldReload = !isQuitting && details.reason !== 'clean-exit' && rendererCrashTimestamps.length <= 3;
+    void fetch(`${SERVER_URL}/api/desktop/recovery/event`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(3000),
+      body: JSON.stringify({
+        level: 'error',
+        category: 'renderer',
+        message: shouldReload
+          ? `Electron renderer process exited (${details.reason}). Reload attempt ${rendererCrashTimestamps.length}/3.`
+          : `Electron renderer process exited repeatedly (${details.reason}, ${rendererCrashTimestamps.length}x in 60s). Auto-reload halted to prevent crash loop.`,
+      }),
+    }).catch(() => undefined);
+    if (shouldReload) {
       mainWindow?.reload();
     }
+  });
+  mainWindow.on('unresponsive', () => {
+    void fetch(`${SERVER_URL}/api/desktop/recovery/event`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(3000),
+      body: JSON.stringify({
+        level: 'warn',
+        category: 'renderer',
+        message: 'Main Electron window became unresponsive.',
+      }),
+    }).catch(() => undefined);
+  });
+  mainWindow.on('responsive', () => {
+    void fetch(`${SERVER_URL}/api/desktop/recovery/event`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(3000),
+      body: JSON.stringify({
+        level: 'info',
+        category: 'renderer',
+        message: 'Main Electron window recovered responsiveness.',
+      }),
+    }).catch(() => undefined);
   });
   mainWindow.webContents.on('did-finish-load', () => {
     void registerBackendBridge();
@@ -1038,6 +1079,44 @@ function registerIpcHandlers() {
   ipcMain.handle('jarvis:set-screen-freeze', (_e, params) => handleBridgeAction('setScreenFreeze', params));
   ipcMain.handle('jarvis:get-screen-freeze-status', () => handleBridgeAction('getScreenFreezeStatus'));
   ipcMain.handle('jarvis:get-system-stats', () => handleBridgeAction('getSystemStats'));
+  ipcMain.handle('jarvis:get-startup-setting', () => {
+    try {
+      const info = app.getLoginItemSettings();
+      return { ok: true, openAtLogin: Boolean(info.openAtLogin) };
+    } catch (err) {
+      return { ok: false, openAtLogin: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+  ipcMain.handle('jarvis:set-startup-setting', (_e, enabled) => {
+    const openAtLogin = Boolean(enabled);
+    try {
+      app.setLoginItemSettings({ openAtLogin, path: process.execPath });
+      void fetch(`${SERVER_URL}/api/desktop/recovery/event`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(3000),
+        body: JSON.stringify({
+          level: 'info',
+          category: 'startup',
+          message: openAtLogin ? 'Enabled launch at Windows startup.' : 'Disabled launch at Windows startup.',
+        }),
+      }).catch(() => undefined);
+      return { ok: true, openAtLogin };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      void fetch(`${SERVER_URL}/api/desktop/recovery/event`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(3000),
+        body: JSON.stringify({
+          level: 'error',
+          category: 'startup',
+          message: `Failed to update startup setting: ${msg}`,
+        }),
+      }).catch(() => undefined);
+      return { ok: false, openAtLogin: false, error: msg };
+    }
+  });
   ipcMain.handle('jarvis:emergency-stop', (_e, reason) => handleBridgeAction('emergencyStop', { reason }));
 
   // --- Floating Neural AI Orb IPC Channels ---

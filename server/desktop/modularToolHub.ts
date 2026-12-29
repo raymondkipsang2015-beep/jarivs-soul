@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { isElectronBridgeConnected } from './electronBridgeClient';
 import { executeFileManagerOperation, FileManagerOperation } from './fileManager';
 import { freezeScreenState, getScreenFreezeStatus, unfreezeScreenState } from './screenFreeze';
@@ -22,6 +23,17 @@ import {
   searchProjectCode,
 } from '../workspaceCoder';
 import { discoverPcFeatures } from './pcDiscovery';
+import {
+  driveWindowsFileDialog,
+  performDesktopDragAndDrop,
+  validateUploadFiles,
+} from './filePickerAndUpload';
+import { getRecoveryStatus } from './restartRecovery';
+import { analyzeUnfamiliarUi, resolveGroundedControl } from './unfamiliarUiAnalyzer';
+import { classifyResponsiveness } from './freezeRecovery';
+import { playwrightDriver } from './playwrightDriver';
+import { electronBridgeClient } from './electronBridgeClient';
+import type { UiElementNode, WindowInfo } from '../../shared/desktopTypes';
 
 export type ModularToolCategory =
   | 'desktop'
@@ -30,7 +42,8 @@ export type ModularToolCategory =
   | 'coding'
   | 'system'
   | 'network'
-  | 'safety';
+  | 'safety'
+  | 'browser';
 
 export interface ModularToolSpec {
   id: string;
@@ -158,6 +171,41 @@ const TOOL_SPECS: Array<Omit<ModularToolSpec, 'availableNow'>> = [
     id: 'safety.screen_freeze',
     category: 'safety',
     description: 'Activate or release the reversible Electron screen-freeze overlay with safety timeout.',
+    riskLevel: 'safe',
+    requiresWindowsElectron: false,
+  },
+  {
+    id: 'files.dialog_and_upload',
+    category: 'files',
+    description: 'Validate multi-file uploads, drive Windows Open/Save/Browse dialogs, or run desktop drag-and-drop.',
+    riskLevel: 'requires_approval',
+    requiresWindowsElectron: false,
+  },
+  {
+    id: 'system.recovery_status',
+    category: 'system',
+    description: 'Inspect restart-recovery journal, interrupted tasks, uncertain steps, and health events.',
+    riskLevel: 'safe',
+    requiresWindowsElectron: false,
+  },
+  {
+    id: 'ui.analyze_unfamiliar',
+    category: 'desktop',
+    description: 'Analyze unfamiliar application UIs via UIA/DOM/OCR with layout fingerprinting and grounded control lookup.',
+    riskLevel: 'safe',
+    requiresWindowsElectron: false,
+  },
+  {
+    id: 'system.diagnose_responsiveness',
+    category: 'system',
+    description: 'Classify frozen app, overloaded host, unresponsive Electron renderer, or system-wide freeze safely.',
+    riskLevel: 'safe',
+    requiresWindowsElectron: false,
+  },
+  {
+    id: 'browser.advanced_action',
+    category: 'browser',
+    description: 'Operate hover menus, nested frames, multi-file uploads, auth detection, popups, lazy scroll, and verified downloads.',
     riskLevel: 'safe',
     requiresWindowsElectron: false,
   },
@@ -318,6 +366,183 @@ export async function executeModularTool(
           });
       return { ok: res.ok, toolId, durationMs: Date.now() - t0, data: res };
     }
+    case 'files.dialog_and_upload': {
+      const action = String(args.action || (args.mode ? 'drive' : 'validate'));
+      if (action === 'validate') {
+        const files = Array.isArray(args.filePaths) ? args.filePaths.map((f) => String(f)) : [];
+        const data = validateUploadFiles(files, {
+          accept: typeof args.accept === 'string' ? args.accept : undefined,
+        });
+        return { ok: data.ok, toolId, durationMs: Date.now() - t0, data, error: data.rejected[0]?.reason };
+      }
+      if (action === 'drag_drop') {
+        if (!approved) {
+          return {
+            ok: false,
+            toolId,
+            durationMs: Date.now() - t0,
+            requiresApproval: true,
+            error: 'Approval required before executing desktop drag-and-drop.',
+          };
+        }
+        const from = args.from as { x: number; y: number } | undefined;
+        const to = args.to as { x: number; y: number } | undefined;
+        if (!from || !to) {
+          return { ok: false, toolId, durationMs: Date.now() - t0, error: 'from and to coordinates are required.' };
+        }
+        const res = await performDesktopDragAndDrop({ from, to });
+        return { ok: res.ok, toolId, durationMs: Date.now() - t0, data: res, error: res.error };
+      }
+      const mode =
+        args.mode === 'save' ? 'save' : args.mode === 'browse_folder' ? 'browse_folder' : 'open';
+      if (mode === 'save' && !approved) {
+        return {
+          ok: false,
+          toolId,
+          durationMs: Date.now() - t0,
+          requiresApproval: true,
+          error: 'Approval required before saving/overwriting a file via Save dialog.',
+        };
+      }
+      const files = Array.isArray(args.filePaths) ? args.filePaths.map((f) => String(f)) : [];
+      const res = await driveWindowsFileDialog({
+        mode,
+        filePaths: files,
+        targetDirectory: typeof args.targetDirectory === 'string' ? args.targetDirectory : undefined,
+        accept: typeof args.accept === 'string' ? args.accept : undefined,
+      });
+      return { ok: res.ok, toolId, durationMs: Date.now() - t0, data: res, error: res.error };
+    }
+    case 'system.recovery_status': {
+      const defaultDataDir = process.env.JARVIS_DATA_DIR
+        ? path.resolve(process.env.JARVIS_DATA_DIR)
+        : process.cwd();
+      const dataDir = typeof args.dataDir === 'string' ? args.dataDir : defaultDataDir;
+      const data = getRecoveryStatus(dataDir);
+      return { ok: true, toolId, durationMs: Date.now() - t0, data };
+    }
+    case 'ui.analyze_unfamiliar': {
+      let windowInfo = (args.windowInfo as WindowInfo | undefined) || null;
+      let elements = Array.isArray(args.elements) ? (args.elements as UiElementNode[]) : [];
+      if (elements.length === 0 && isElectronBridgeConnected()) {
+        windowInfo = windowInfo || (await electronBridgeClient.inspectForegroundWindow());
+        elements = await electronBridgeClient.queryUiaElements(80);
+      }
+      const layout = analyzeUnfamiliarUi({
+        windowInfo,
+        elements,
+        viewportWidth: typeof args.viewportWidth === 'number' ? args.viewportWidth : undefined,
+        viewportHeight: typeof args.viewportHeight === 'number' ? args.viewportHeight : undefined,
+        previousFingerprint:
+          typeof args.previousFingerprint === 'string' ? args.previousFingerprint : undefined,
+      });
+      const resolution =
+        typeof args.targetQuery === 'string'
+          ? resolveGroundedControl(layout, args.targetQuery)
+          : undefined;
+      return { ok: true, toolId, durationMs: Date.now() - t0, data: { layout, resolution } };
+    }
+    case 'system.diagnose_responsiveness': {
+      let windows = Array.isArray(args.windows) ? (args.windows as WindowInfo[]) : [];
+      if (windows.length === 0 && isElectronBridgeConnected()) {
+        windows = await electronBridgeClient.listWindows();
+      }
+      const data = classifyResponsiveness({
+        windows,
+        targetWindowTitle:
+          typeof args.targetWindowTitle === 'string' ? args.targetWindowTitle : undefined,
+        cpuPercent: typeof args.cpuPercent === 'number' ? args.cpuPercent : undefined,
+        ramUsedPercent: typeof args.ramUsedPercent === 'number' ? args.ramUsedPercent : undefined,
+        ipcResponsive: typeof args.ipcResponsive === 'boolean' ? args.ipcResponsive : true,
+        electronRendererUnresponsive: args.electronRendererUnresponsive === true,
+      });
+      return { ok: true, toolId, durationMs: Date.now() - t0, data };
+    }
+    case 'browser.advanced_action': {
+      const action = String(args.action || 'status');
+      try {
+        switch (action) {
+          case 'status':
+            return { ok: true, toolId, durationMs: Date.now() - t0, data: playwrightDriver.getStatus() };
+          case 'frames':
+            return { ok: true, toolId, durationMs: Date.now() - t0, data: await playwrightDriver.inspectFrames() };
+          case 'click_in_frame':
+            return {
+              ok: true,
+              toolId,
+              durationMs: Date.now() - t0,
+              data: await playwrightDriver.clickInFrame(String(args.frameMatch || ''), String(args.target || '')),
+            };
+          case 'hover_select':
+            return {
+              ok: true,
+              toolId,
+              durationMs: Date.now() - t0,
+              data: await playwrightDriver.hoverAndSelectMenu(
+                String(args.hoverSelector || ''),
+                String(args.target || ''),
+                {
+                  frameMatch: typeof args.frameMatch === 'string' ? args.frameMatch : undefined,
+                },
+              ),
+            };
+          case 'upload': {
+            const files = Array.isArray(args.filePaths) ? args.filePaths.map((f) => String(f)) : [];
+            const data = await playwrightDriver.uploadFiles(String(args.selector || 'input[type="file"]'), files, {
+              expectedSuccessText: typeof args.expectedSuccessText === 'string' ? args.expectedSuccessText : undefined,
+              frameMatch: typeof args.frameMatch === 'string' ? args.frameMatch : undefined,
+              timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+            });
+            return { ok: data.ok, toolId, durationMs: Date.now() - t0, data, error: data.error };
+          }
+          case 'upload_progress':
+            return { ok: true, toolId, durationMs: Date.now() - t0, data: await playwrightDriver.inspectUploadProgress() };
+          case 'detect_auth':
+            return { ok: true, toolId, durationMs: Date.now() - t0, data: await playwrightDriver.detectAuthOrPermissionPrompt() };
+          case 'scroll_lazy':
+            return {
+              ok: true,
+              toolId,
+              durationMs: Date.now() - t0,
+              data: await playwrightDriver.scrollLazyLoad(
+                typeof args.maxSteps === 'number' ? args.maxSteps : 4,
+              ),
+            };
+          case 'tabs':
+            return { ok: true, toolId, durationMs: Date.now() - t0, data: await playwrightDriver.listTabs() };
+          case 'switch_tab':
+            return {
+              ok: true,
+              toolId,
+              durationMs: Date.now() - t0,
+              data: await playwrightDriver.switchTab(Number(args.index || 0)),
+            };
+          case 'drag_drop':
+            return {
+              ok: true,
+              toolId,
+              durationMs: Date.now() - t0,
+              data: await playwrightDriver.dragAndDrop(String(args.sourceSelector || ''), String(args.targetSelector || '')),
+            };
+          case 'download': {
+            const res = await playwrightDriver.downloadWithVerification(
+              String(args.triggerSelector || ''),
+              String(args.targetDir || process.cwd()),
+            );
+            return { ok: res.ok, toolId, durationMs: Date.now() - t0, data: res, error: res.error };
+          }
+          default:
+            return { ok: false, toolId, durationMs: Date.now() - t0, error: `Unknown browser action: ${action}` };
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          toolId,
+          durationMs: Date.now() - t0,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
     default:
       return {
         ok: false,
@@ -384,6 +609,47 @@ export function buildAutonomousPlan(goal: string): {
       { phase: 'CORRECT', action: 'Propose minimal backup-protected edit (approval required).', toolId: 'coding.edit_with_backup', requiresApproval: true },
       { phase: 'VERIFY', action: 'Run allowlisted test/lint/build check and confirm zero regressions.', toolId: 'coding.check' },
     );
+  } else if (/\b(upload|file picker|save dialog|open dialog|browse folder|drag and drop|drag-and-drop|attach file)\b/.test(low)) {
+    intent = 'file_picker_upload';
+    recommendedTools.push('files.dialog_and_upload', 'browser.advanced_action');
+    steps.push(
+      { phase: 'PLAN', action: 'Validate target files (type, size, secret-file block) and detect active dialog or browser file input.', toolId: 'files.dialog_and_upload' },
+      { phase: 'EXECUTE', action: 'Select/upload file(s) via native UIA dialog or browser automation.', toolId: 'files.dialog_and_upload', requiresApproval: true },
+      { phase: 'OBSERVE', action: 'Inspect upload progress, error banners, or dialog closure.' },
+      { phase: 'VERIFY', action: 'Verify saved file on disk or upload confirmation text in DOM.', toolId: 'browser.advanced_action' },
+    );
+  } else if (/\b(restart|reboot|crash recovery|interrupted task|recovery status|startup with windows)\b/.test(low)) {
+    intent = 'restart_recovery';
+    recommendedTools.push('system.recovery_status');
+    steps.push(
+      { phase: 'PLAN', action: 'Read atomic recovery journal and reconcile interrupted or uncertain steps.' },
+      { phase: 'EXECUTE', action: 'Query recovery journal status without repeating completed steps.', toolId: 'system.recovery_status' },
+      { phase: 'VERIFY', action: 'Report interrupted tasks needing review and safe resume eligibility.' },
+    );
+  } else if (/\b(frozen|not responding|unresponsive|hung|stuck app|stalled)\b/.test(low)) {
+    intent = 'freeze_recovery';
+    recommendedTools.push('system.diagnose_responsiveness');
+    steps.push(
+      { phase: 'PLAN', action: 'Classify frozen app, overloaded host, unresponsive renderer, or system-wide freeze.' },
+      { phase: 'EXECUTE', action: 'Diagnose responsiveness while checking unsaved-work risk and protected processes.', toolId: 'system.diagnose_responsiveness' },
+      { phase: 'VERIFY', action: 'Apply safe recovery (wait/Escape/backoff) and require approval before terminating any process.' },
+    );
+  } else if (/\b(unfamiliar|new app|unknown interface|inspect ui|analyze ui|layout)\b/.test(low)) {
+    intent = 'unfamiliar_ui';
+    recommendedTools.push('ui.analyze_unfamiliar');
+    steps.push(
+      { phase: 'PLAN', action: 'Capture grounded UIA/DOM/OCR controls and classify window archetype and regions.' },
+      { phase: 'EXECUTE', action: 'Build grounded layout map and detect layout fingerprint changes.', toolId: 'ui.analyze_unfamiliar' },
+      { phase: 'VERIFY', action: 'Resolve target control strictly from observed elements without guessing coordinates.' },
+    );
+  } else if (/\b(iframe|nested frame|hover menu|dropdown|popup|lazy load|download|captcha|2fa)\b/.test(low)) {
+    intent = 'advanced_browser';
+    recommendedTools.push('browser.advanced_action');
+    steps.push(
+      { phase: 'PLAN', action: 'Check auth/CAPTCHA prompts, frames, tabs, and dynamic controls before acting.' },
+      { phase: 'EXECUTE', action: 'Perform hover/frame/scroll/popup/download action safely.', toolId: 'browser.advanced_action' },
+      { phase: 'VERIFY', action: 'Verify DOM state or downloaded file integrity on disk.' },
+    );
   } else if (/\b(spreadsheet|csv|tsv|excel|table|columns)\b/.test(low)) {
     intent = 'spreadsheet_analysis';
     recommendedTools.push('documents.analyze_spreadsheet');
@@ -402,10 +668,10 @@ export function buildAutonomousPlan(goal: string): {
     );
   } else if (/\b(research|search|chrome|browser|report)\b/.test(low)) {
     intent = 'browser_research';
-    recommendedTools.push('files.manage');
+    recommendedTools.push('files.manage', 'browser.advanced_action');
     steps.push(
       { phase: 'PLAN', action: 'Open browser search, collect verifiable sources, and synthesize findings.' },
-      { phase: 'EXECUTE', action: 'Perform search and draft structured report.' },
+      { phase: 'EXECUTE', action: 'Perform search and draft structured report.', toolId: 'browser.advanced_action' },
       { phase: 'OBSERVE', action: 'Verify browser page content and saved report path.' },
       { phase: 'VERIFY', action: 'Confirm report saved cleanly (with approval if writing to disk).', toolId: 'files.manage', requiresApproval: true },
     );
@@ -420,4 +686,70 @@ export function buildAutonomousPlan(goal: string): {
 
   steps.push({ phase: 'COMPLETE', action: 'Report verified results and any pending approvals honestly.' });
   return { goal: g, intent, steps, recommendedTools };
+}
+
+export interface RecoveryAttemptResult<T = unknown> {
+  ok: boolean;
+  usedMethod: string;
+  attempts: Array<{ method: string; ok: boolean; error?: string; durationMs: number }>;
+  result?: T;
+  phases: Array<'UNDERSTAND' | 'PLAN' | 'EXECUTE' | 'OBSERVE' | 'DETECT FAILURE' | 'RECOVER' | 'VERIFY' | 'REPORT'>;
+}
+
+/**
+ * Unified autonomous recovery runner: tries ordered strategies without repeating
+ * a failing method blindly.
+ */
+export async function executeWithAutonomousRecovery<T>(
+  strategies: Array<{
+    name: string;
+    run: () => Promise<{ ok: boolean; result?: T; error?: string }>;
+  }>,
+  verify?: (result: T | undefined) => boolean | Promise<boolean>,
+): Promise<RecoveryAttemptResult<T>> {
+  const attempts: RecoveryAttemptResult<T>['attempts'] = [];
+  const phases: RecoveryAttemptResult<T>['phases'] = ['UNDERSTAND', 'PLAN'];
+
+  for (let i = 0; i < strategies.length; i++) {
+    const strat = strategies[i];
+    const t0 = Date.now();
+    phases.push('EXECUTE', 'OBSERVE');
+    try {
+      const outcome = await strat.run();
+      if (outcome.ok) {
+        const verified = verify ? await verify(outcome.result) : true;
+        if (verified) {
+          phases.push('VERIFY', 'REPORT');
+          attempts.push({ method: strat.name, ok: true, durationMs: Date.now() - t0 });
+          return { ok: true, usedMethod: strat.name, attempts, result: outcome.result, phases };
+        }
+        attempts.push({
+          method: strat.name,
+          ok: false,
+          error: 'Post-action verification did not confirm success.',
+          durationMs: Date.now() - t0,
+        });
+      } else {
+        attempts.push({
+          method: strat.name,
+          ok: false,
+          error: outcome.error || 'Strategy returned failure.',
+          durationMs: Date.now() - t0,
+        });
+      }
+    } catch (err) {
+      attempts.push({
+        method: strat.name,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        durationMs: Date.now() - t0,
+      });
+    }
+    if (i < strategies.length - 1) {
+      phases.push('DETECT FAILURE', 'RECOVER');
+    }
+  }
+
+  phases.push('DETECT FAILURE', 'REPORT');
+  return { ok: false, usedMethod: '', attempts, phases };
 }

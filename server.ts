@@ -136,6 +136,18 @@ import {
 import { executeFastVoiceCommand } from './server/desktop/voiceControlExecutor';
 import { discoverPcFeatures } from './server/desktop/pcDiscovery';
 import {
+  driveWindowsFileDialog,
+  performDesktopDragAndDrop,
+  validateUploadFiles,
+} from './server/desktop/filePickerAndUpload';
+import {
+  appendRecoveryEvent,
+  getRecoveryStatus,
+  markCleanShutdown,
+  reconcileInterruptedTasksOnBoot,
+} from './server/desktop/restartRecovery';
+import { classifyResponsiveness } from './server/desktop/freezeRecovery';
+import {
   apiNotFoundHandler,
   jsonSyntaxErrorHandler,
   securityHeadersMiddleware,
@@ -3480,6 +3492,123 @@ async function startServer() {
     }
   });
 
+  // --- Advanced Computer-Use Upgrade Routes (File Dialog, Restart Recovery, Unfamiliar UI, Responsiveness, Advanced Browser) ---
+  app.get('/api/desktop/recovery/status', (_req, res) => {
+    return res.json(getRecoveryStatus(SKILLS_DATA_ROOT));
+  });
+
+  app.post('/api/desktop/recovery/event', (req, res) => {
+    const body = (req.body || {}) as {
+      level?: 'info' | 'warn' | 'error';
+      category?: 'boot' | 'crash' | 'freeze' | 'renderer' | 'task' | 'startup';
+      message?: string;
+    };
+    const msg = typeof body.message === 'string' ? body.message.trim().slice(0, 320) : '';
+    if (!msg) return res.status(400).json({ ok: false, error: 'message is required.' });
+    const level = body.level === 'warn' || body.level === 'error' ? body.level : 'info';
+    const allowedCats = new Set(['boot', 'crash', 'freeze', 'renderer', 'task', 'startup']);
+    const category = body.category && allowedCats.has(body.category) ? body.category : 'task';
+    const entry = appendRecoveryEvent(SKILLS_DATA_ROOT, { level, category, message: msg });
+    return res.json({ ok: true, entry });
+  });
+
+  app.post('/api/desktop/file-dialog', async (req, res) => {
+    const body = (req.body || {}) as {
+      action?: 'validate' | 'drive';
+      mode?: 'open' | 'save' | 'browse_folder';
+      filePaths?: string[];
+      targetDirectory?: string;
+      accept?: string;
+      approved?: boolean;
+    };
+    const files = Array.isArray(body.filePaths) ? body.filePaths.map((p) => String(p)) : [];
+    if (body.action === 'validate') {
+      const validation = validateUploadFiles(files, { accept: body.accept });
+      return res.status(validation.ok ? 200 : 400).json(validation);
+    }
+    const mode =
+      body.mode === 'save' ? 'save' : body.mode === 'browse_folder' ? 'browse_folder' : 'open';
+    if (mode === 'save' && body.approved !== true) {
+      return res.status(403).json({
+        ok: false,
+        requiresApproval: true,
+        mode,
+        error: 'Explicit user approval is required before saving or overwriting a file.',
+      });
+    }
+    const result = await driveWindowsFileDialog({
+      mode,
+      filePaths: files,
+      targetDirectory: body.targetDirectory,
+      accept: body.accept,
+    });
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/desktop/drag-drop', async (req, res) => {
+    const body = (req.body || {}) as {
+      from?: { x: number; y: number };
+      to?: { x: number; y: number };
+      label?: string;
+      approved?: boolean;
+    };
+    if (!body.from || !body.to) {
+      return res.status(400).json({ ok: false, error: 'from and to coordinates are required.' });
+    }
+    if (isElectronBridgeConnected() && body.approved !== true) {
+      return res.status(403).json({
+        ok: false,
+        requiresApproval: true,
+        error: 'Explicit user approval is required before executing desktop drag-and-drop.',
+      });
+    }
+    const result = await performDesktopDragAndDrop({
+      from: body.from,
+      to: body.to,
+      label: body.label,
+    });
+    return res.status(result.ok ? 200 : 503).json(result);
+  });
+
+  app.post('/api/desktop/ui-analyze', async (req, res) => {
+    const result = await executeModularTool('ui.analyze_unfamiliar', (req.body || {}) as Record<string, unknown>);
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/desktop/responsiveness', async (req, res) => {
+    const body = (req.body || {}) as {
+      windows?: Array<{ id: string; title: string; processName: string; isResponding?: boolean; bounds?: { x: number; y: number; width: number; height: number } }>;
+      targetWindowTitle?: string;
+      cpuPercent?: number;
+      ramUsedPercent?: number;
+      ipcResponsive?: boolean;
+      electronRendererUnresponsive?: boolean;
+    };
+    const windows =
+      Array.isArray(body.windows) && body.windows.length > 0
+        ? body.windows
+        : isElectronBridgeConnected()
+          ? await electronBridgeClient.listWindows()
+          : [];
+    const diagnosis = classifyResponsiveness({
+      windows: windows as Parameters<typeof classifyResponsiveness>[0]['windows'],
+      targetWindowTitle: body.targetWindowTitle,
+      cpuPercent: body.cpuPercent,
+      ramUsedPercent: body.ramUsedPercent,
+      ipcResponsive: body.ipcResponsive,
+      electronRendererUnresponsive: body.electronRendererUnresponsive,
+    });
+    return res.json({ ok: true, diagnosis });
+  });
+
+  app.post('/api/desktop/browser-advanced', async (req, res) => {
+    const result = await executeModularTool(
+      'browser.advanced_action',
+      (req.body || {}) as Record<string, unknown>,
+    );
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+
   app.post('/api/desktop/voice-command', async (req, res) => {
     const body = (req.body || {}) as { command?: string; approved?: boolean };
     if (!body.command || !String(body.command).trim()) {
@@ -4987,6 +5116,7 @@ async function startServer() {
     orbStateController.clearTransientOperationsOnShutdown();
     orbStateController.dispose();
     stopProactiveMonitor();
+    markCleanShutdown(SKILLS_DATA_ROOT);
     for (const client of wss.clients) {
       try {
         client.close(1001, 'Server shutting down');
@@ -5016,6 +5146,7 @@ async function startServer() {
   });
 
   startProactiveMonitor(() => ai, 30000);
+  reconcileInterruptedTasksOnBoot(SKILLS_DATA_ROOT);
 
   const BIND_HOST =
     process.env.HOST || (process.env.ELECTRON_RUN_AS_NODE === '1' ? '127.0.0.1' : '0.0.0.0');

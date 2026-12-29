@@ -2,8 +2,8 @@
 import "dotenv/config";
 import express from "express";
 import http from "http";
-import path9 from "path";
-import fs10 from "fs";
+import path14 from "path";
+import fs12 from "fs";
 import { fileURLToPath as fileURLToPath2 } from "url";
 import { WebSocketServer, WebSocket } from "ws";
 import {
@@ -3002,7 +3002,294 @@ ${ctx.artifacts.testsJson}`,
 
 // server/desktop/desktopAgent.ts
 import { EventEmitter as EventEmitter2 } from "node:events";
+import path7 from "node:path";
 import { Type as Type4 } from "@google/genai";
+
+// server/desktop/restartRecovery.ts
+import fs3 from "node:fs";
+import path3 from "node:path";
+var MAX_TASKS = 40;
+var MAX_EVENTS = 120;
+function getJournalPath(dataDir) {
+  return path3.join(dataDir, "recovery-journal.json");
+}
+function emptyState() {
+  return {
+    version: 1,
+    lastBootAt: (/* @__PURE__ */ new Date()).toISOString(),
+    lastShutdownClean: true,
+    startupCount: 0,
+    tasks: [],
+    events: []
+  };
+}
+function loadRecoveryJournal(dataDir) {
+  const filePath = getJournalPath(dataDir);
+  try {
+    if (!fs3.existsSync(filePath)) return emptyState();
+    const parsed = JSON.parse(fs3.readFileSync(filePath, "utf8"));
+    return {
+      version: 1,
+      lastBootAt: typeof parsed.lastBootAt === "string" ? parsed.lastBootAt : (/* @__PURE__ */ new Date()).toISOString(),
+      lastShutdownClean: parsed.lastShutdownClean !== false,
+      startupCount: typeof parsed.startupCount === "number" ? parsed.startupCount : 0,
+      tasks: Array.isArray(parsed.tasks) ? parsed.tasks.slice(0, MAX_TASKS) : [],
+      events: Array.isArray(parsed.events) ? parsed.events.slice(0, MAX_EVENTS) : []
+    };
+  } catch {
+    return emptyState();
+  }
+}
+function saveRecoveryJournal(dataDir, state) {
+  const filePath = getJournalPath(dataDir);
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  try {
+    fs3.mkdirSync(path3.dirname(filePath), { recursive: true });
+    state.tasks = state.tasks.slice(0, MAX_TASKS);
+    state.events = state.events.slice(0, MAX_EVENTS);
+    fs3.writeFileSync(tmpPath, JSON.stringify(state, null, 2), "utf8");
+    fs3.renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      if (fs3.existsSync(tmpPath)) fs3.unlinkSync(tmpPath);
+    } catch {
+    }
+  }
+}
+function appendRecoveryEvent(dataDir, entry) {
+  const state = loadRecoveryJournal(dataDir);
+  const record = {
+    id: `rcv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    ...entry
+  };
+  state.events.unshift(record);
+  saveRecoveryJournal(dataDir, state);
+  return record;
+}
+function reconcileInterruptedTasksOnBoot(dataDir) {
+  const state = loadRecoveryJournal(dataDir);
+  const uncleanPreviousShutdown = !state.lastShutdownClean;
+  const interruptedTaskIds = [];
+  let unknownStepCount = 0;
+  for (const task of state.tasks) {
+    if (task.status === "running" || task.status === "paused" || task.status === "awaiting_approval") {
+      task.status = "interrupted_needs_review";
+      task.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      task.interruptedReason = uncleanPreviousShutdown ? "Previous session ended unexpectedly (possible Windows restart or crash)." : "Task was left incomplete when the server stopped.";
+      let hasUnknownStep = false;
+      for (const step of task.steps) {
+        if (step.status === "in_flight") {
+          step.status = "outcome_unknown";
+          unknownStepCount += 1;
+          hasUnknownStep = true;
+        }
+      }
+      task.safeToResume = !hasUnknownStep;
+      interruptedTaskIds.push(task.taskId);
+    }
+  }
+  state.lastBootAt = (/* @__PURE__ */ new Date()).toISOString();
+  state.lastShutdownClean = false;
+  state.startupCount += 1;
+  state.events.unshift({
+    id: `rcv_boot_${Date.now()}`,
+    level: uncleanPreviousShutdown || interruptedTaskIds.length > 0 ? "warn" : "info",
+    category: "boot",
+    message: interruptedTaskIds.length > 0 ? `Recovered after restart/stop: ${interruptedTaskIds.length} interrupted task(s) flagged for review (${unknownStepCount} uncertain step(s)).` : "Clean startup reconciled \u2014 no interrupted tasks found.",
+    timestamp: state.lastBootAt
+  });
+  saveRecoveryJournal(dataDir, state);
+  return { uncleanPreviousShutdown, interruptedTaskIds, unknownStepCount };
+}
+function markCleanShutdown(dataDir) {
+  const state = loadRecoveryJournal(dataDir);
+  state.lastShutdownClean = true;
+  state.events.unshift({
+    id: `rcv_shut_${Date.now()}`,
+    level: "info",
+    category: "boot",
+    message: "Graceful shutdown completed.",
+    timestamp: (/* @__PURE__ */ new Date()).toISOString()
+  });
+  saveRecoveryJournal(dataDir, state);
+}
+function checkpointTaskStart(dataDir, params) {
+  const state = loadRecoveryJournal(dataDir);
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const existing = state.tasks.find((t) => t.taskId === params.taskId);
+  if (existing) {
+    existing.status = "running";
+    existing.updatedAt = now;
+    if (params.conversationSummary) existing.conversationSummary = params.conversationSummary;
+    saveRecoveryJournal(dataDir, state);
+    return existing;
+  }
+  const record = {
+    taskId: params.taskId,
+    goal: params.goal.slice(0, 300),
+    status: "running",
+    startedAt: now,
+    updatedAt: now,
+    conversationSummary: params.conversationSummary?.slice(0, 500),
+    steps: [],
+    safeToResume: true
+  };
+  state.tasks.unshift(record);
+  saveRecoveryJournal(dataDir, state);
+  return record;
+}
+function checkpointStepStart(dataDir, taskId, step) {
+  const state = loadRecoveryJournal(dataDir);
+  const task = state.tasks.find((t) => t.taskId === taskId);
+  if (!task) return;
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  task.updatedAt = now;
+  const existing = task.steps.find((s) => s.stepId === step.stepId);
+  if (existing) {
+    existing.status = "in_flight";
+    existing.startedAt = now;
+  } else {
+    task.steps.push({
+      stepId: step.stepId,
+      idempotencyKey: step.idempotencyKey,
+      description: step.description.slice(0, 200),
+      status: "in_flight",
+      startedAt: now
+    });
+  }
+  saveRecoveryJournal(dataDir, state);
+}
+function checkpointStepFinish(dataDir, taskId, stepId, status, detail) {
+  const state = loadRecoveryJournal(dataDir);
+  const task = state.tasks.find((t) => t.taskId === taskId);
+  if (!task) return;
+  const step = task.steps.find((s) => s.stepId === stepId);
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  task.updatedAt = now;
+  if (step) {
+    step.status = status;
+    step.completedAt = now;
+    if (detail) step.detail = detail.slice(0, 240);
+  }
+  saveRecoveryJournal(dataDir, state);
+}
+function checkpointTaskFinish(dataDir, taskId, status) {
+  const state = loadRecoveryJournal(dataDir);
+  const task = state.tasks.find((t) => t.taskId === taskId);
+  if (!task) return;
+  task.status = status;
+  task.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveRecoveryJournal(dataDir, state);
+}
+function getRecoveryStatus(dataDir) {
+  const state = loadRecoveryJournal(dataDir);
+  return {
+    state,
+    interruptedTasks: state.tasks.filter((t) => t.status === "interrupted_needs_review"),
+    activeTasks: state.tasks.filter(
+      (t) => t.status === "running" || t.status === "paused" || t.status === "awaiting_approval"
+    )
+  };
+}
+
+// server/desktop/freezeRecovery.ts
+var PROTECTED_SYSTEM_PROCESSES = /* @__PURE__ */ new Set([
+  "explorer",
+  "explorer.exe",
+  "winlogon",
+  "winlogon.exe",
+  "csrss",
+  "csrss.exe",
+  "lsass",
+  "lsass.exe",
+  "dwm",
+  "dwm.exe",
+  "services",
+  "services.exe",
+  "svchost",
+  "svchost.exe",
+  "system",
+  "smss.exe",
+  "wininit.exe"
+]);
+function hasLikelyUnsavedWork(windowTitle) {
+  const t = (windowTitle || "").trim();
+  if (!t) return false;
+  return /^\*\S|^\*\s|\s\*(\s|$)|\*\s*-/.test(t) || /\b(unsaved|untitled|draft|modified|document\d+|book\d+)\b/i.test(t);
+}
+function isProtectedSystemProcess(processName) {
+  if (!processName) return false;
+  return PROTECTED_SYSTEM_PROCESSES.has(processName.trim().toLowerCase());
+}
+function classifyResponsiveness(input) {
+  if (input.electronRendererUnresponsive) {
+    return {
+      kind: "unresponsive_renderer",
+      affectedProcess: "electron-renderer",
+      affectedWindowTitle: "Jarvis-Soul Desktop Window",
+      hasUnsavedWorkRisk: false,
+      protectedProcess: true,
+      recommendedStrategy: "reload_electron_renderer",
+      requiresApprovalToTerminate: true,
+      explanation: "The Jarvis-Soul Electron renderer stopped responding while the main process and background bridge remain alive."
+    };
+  }
+  const unresponsiveWindows = (input.windows || []).filter((w) => w.isResponding === false);
+  const ipcStalled = input.ipcResponsive === false;
+  if (ipcStalled || unresponsiveWindows.length >= 3) {
+    return {
+      kind: "system_freeze",
+      affectedProcess: null,
+      affectedWindowTitle: null,
+      hasUnsavedWorkRisk: true,
+      protectedProcess: true,
+      recommendedStrategy: "trigger_emergency_recovery",
+      requiresApprovalToTerminate: true,
+      explanation: ipcStalled ? "Desktop bridge heartbeat stalled alongside UI delays \u2014 possible Windows-wide freeze." : `${unresponsiveWindows.length} separate application windows stopped responding simultaneously \u2014 possible system-wide freeze.`
+    };
+  }
+  const targetLow = (input.targetWindowTitle || "").toLowerCase();
+  const hungTarget = (targetLow ? unresponsiveWindows.find((w) => w.title.toLowerCase().includes(targetLow)) : void 0) || unresponsiveWindows[0];
+  if (hungTarget) {
+    const unsaved = hasLikelyUnsavedWork(hungTarget.title);
+    const prot = isProtectedSystemProcess(hungTarget.processName);
+    return {
+      kind: "frozen_app",
+      affectedProcess: hungTarget.processName || null,
+      affectedWindowTitle: hungTarget.title || null,
+      hasUnsavedWorkRisk: unsaved,
+      protectedProcess: prot,
+      recommendedStrategy: prot ? "wait_and_recheck" : unsaved ? "send_escape_cancel" : "request_reopen_approval",
+      requiresApprovalToTerminate: true,
+      explanation: unsaved ? `Application "${hungTarget.title}" is frozen and may have unsaved work. Prefer waiting or Escape before asking to reopen.` : prot ? `Protected Windows process "${hungTarget.processName}" is not responding. Waiting safely without termination.` : `Application "${hungTarget.title}" (${hungTarget.processName}) stopped responding. Safe recovery: wait/cancel first, then request approval before closing or reopening.`
+    };
+  }
+  const highCpu = typeof input.cpuPercent === "number" && input.cpuPercent >= 85;
+  const highRam = typeof input.ramUsedPercent === "number" && input.ramUsedPercent >= 88;
+  if (highCpu || highRam) {
+    return {
+      kind: "overloaded_app",
+      affectedProcess: targetLow ? input.targetWindowTitle || null : null,
+      affectedWindowTitle: targetLow ? input.targetWindowTitle || null : null,
+      hasUnsavedWorkRisk: false,
+      protectedProcess: false,
+      recommendedStrategy: "retry_with_backoff",
+      requiresApprovalToTerminate: true,
+      explanation: `System is overloaded (${highCpu ? `CPU ${input.cpuPercent}%` : ""}${highCpu && highRam ? ", " : ""}${highRam ? `RAM ${input.ramUsedPercent}%` : ""}) but windows are still responding. Backing off instead of restarting apps.`
+    };
+  }
+  return {
+    kind: "healthy",
+    affectedProcess: null,
+    affectedWindowTitle: null,
+    hasUnsavedWorkRisk: false,
+    protectedProcess: false,
+    recommendedStrategy: "none",
+    requiresApprovalToTerminate: true,
+    explanation: "All monitored application windows and the desktop bridge are responding normally."
+  };
+}
 
 // server/desktop/electronBridgeClient.ts
 var registeredBridge = null;
@@ -3321,8 +3608,405 @@ import { Type as Type2 } from "@google/genai";
 import { createWorker } from "tesseract.js";
 
 // server/desktop/playwrightDriver.ts
-import fs3 from "node:fs";
+import fs5 from "node:fs";
+import path5 from "node:path";
 import { chromium } from "playwright-core";
+
+// server/desktop/filePickerAndUpload.ts
+import fs4 from "node:fs";
+import path4 from "node:path";
+var FORBIDDEN_SECRET_PATTERNS = [
+  /^\.env(\..+)?$/i,
+  /\.pem$/i,
+  /\.key$/i,
+  /id_rsa/i,
+  /credentials\.json$/i,
+  /secrets?\.json$/i
+];
+function isSensitiveFile(filePath) {
+  const base = path4.basename(filePath);
+  return FORBIDDEN_SECRET_PATTERNS.some((pat) => pat.test(base));
+}
+function matchesAcceptFilter(filePath, acceptFilter) {
+  if (!acceptFilter || !acceptFilter.trim()) return true;
+  const ext = path4.extname(filePath).toLowerCase();
+  const tokens = acceptFilter.split(",").map((t) => t.trim().replace(/^["']|["']$/g, "").toLowerCase()).filter(Boolean);
+  if (tokens.length === 0 || tokens.includes("*") || tokens.includes("*/*") || tokens.includes("*.*")) {
+    return true;
+  }
+  const mimeByExt = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+    ".pdf": "application/pdf",
+    ".txt": "text/plain",
+    ".csv": "text/csv",
+    ".json": "application/json",
+    ".md": "text/markdown",
+    ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xls": "application/vnd.ms-excel",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".zip": "application/zip",
+    ".mp4": "video/mp4",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav"
+  };
+  const fileMime = mimeByExt[ext] || "application/octet-stream";
+  return tokens.some((tok) => {
+    if (tok.startsWith(".")) return ext === tok;
+    if (tok.endsWith("/*")) {
+      const prefix = tok.slice(0, -1);
+      return fileMime.startsWith(prefix);
+    }
+    return fileMime === tok;
+  });
+}
+function validateUploadFiles(filePaths, options) {
+  const maxBytes = options?.maxBytes ?? 100 * 1024 * 1024;
+  const maxFiles = options?.maxFiles ?? 25;
+  const validPaths = [];
+  const rejected = [];
+  let totalBytes = 0;
+  if (!Array.isArray(filePaths) || filePaths.length === 0) {
+    return {
+      ok: false,
+      validPaths: [],
+      rejected: [{ filePath: "", reason: "No file paths provided." }],
+      totalBytes: 0
+    };
+  }
+  for (const rawPath of filePaths.slice(0, maxFiles)) {
+    const resolved = path4.resolve(String(rawPath || "").trim());
+    if (!rawPath || !rawPath.trim()) {
+      rejected.push({ filePath: String(rawPath), reason: "Empty file path." });
+      continue;
+    }
+    if (isSensitiveFile(resolved)) {
+      rejected.push({
+        filePath: resolved,
+        reason: "Sensitive credential/secret files cannot be uploaded automatically."
+      });
+      continue;
+    }
+    try {
+      const stat = fs4.statSync(resolved);
+      if (!stat.isFile()) {
+        rejected.push({ filePath: resolved, reason: "Path is not a regular file." });
+        continue;
+      }
+      if (stat.size > maxBytes) {
+        rejected.push({
+          filePath: resolved,
+          reason: `File exceeds size limit (${Math.round(stat.size / 1024 / 1024)} MB).`
+        });
+        continue;
+      }
+      if (!matchesAcceptFilter(resolved, options?.accept)) {
+        rejected.push({
+          filePath: resolved,
+          reason: `File extension "${path4.extname(resolved) || "(none)"}" is not accepted by filter "${options?.accept}".`
+        });
+        continue;
+      }
+      totalBytes += stat.size;
+      validPaths.push(resolved);
+    } catch {
+      rejected.push({ filePath: resolved, reason: "File does not exist or is not readable." });
+    }
+  }
+  if (filePaths.length > maxFiles) {
+    rejected.push({
+      filePath: "(excess)",
+      reason: `Exceeded maximum batch upload count (${maxFiles}).`
+    });
+  }
+  return {
+    ok: validPaths.length > 0 && rejected.length === 0,
+    validPaths,
+    rejected,
+    totalBytes
+  };
+}
+function detectWindowsFileDialog(windowInfo, elements = []) {
+  const title = (windowInfo?.title || "").trim();
+  const lowTitle = title.toLowerCase();
+  let kind = "none";
+  if (/\b(save as|save file|save document|export as)\b/.test(lowTitle)) {
+    kind = "save";
+  } else if (/\b(browse for folder|select folder|choose folder)\b/.test(lowTitle)) {
+    kind = "browse_folder";
+  } else if (/\b(open|choose file|select file|attach file|upload|insert file)\b/.test(lowTitle)) {
+    kind = "open";
+  }
+  const fileNameInput = elements.find(
+    (e) => /edit|textbox|combobox/i.test(e.type) && /\b(file name|filename|folder)\b/i.test(e.label)
+  ) || null;
+  const addressBar = elements.find(
+    (e) => /edit|toolbar|breadcrumb|combobox/i.test(e.type) && /\b(address|location|path)\b/i.test(e.label)
+  ) || null;
+  const confirmButton = elements.find(
+    (e) => /button/i.test(e.type) && /^(open|save|select folder|ok|choose|upload)$/i.test(e.label.trim())
+  ) || null;
+  const cancelButton = elements.find(
+    (e) => /button/i.test(e.type) && /^cancel$/i.test(e.label.trim())
+  ) || null;
+  const filterEl = elements.find((e) => /\(\*\.[a-z0-9.;|*\s]+\)/i.test(e.label)) || null;
+  const errorBanner = elements.find(
+    (e) => /\b(invalid file|not supported|file not found|cannot open|too large|access denied|wrong file type)\b/i.test(
+      e.label
+    )
+  ) || null;
+  if (kind === "none" && fileNameInput && confirmButton) {
+    const btnLow = confirmButton.label.toLowerCase();
+    kind = btnLow.includes("save") ? "save" : btnLow.includes("folder") ? "browse_folder" : "open";
+  }
+  const isDialog = kind !== "none" || Boolean(fileNameInput && confirmButton && cancelButton);
+  const allowsMultiple = kind === "open" && !/\bsingle\b/i.test(lowTitle);
+  return {
+    isDialog,
+    kind,
+    windowTitle: title,
+    fileNameInput,
+    addressBar,
+    confirmButton,
+    cancelButton,
+    fileTypeFilter: filterEl?.label || null,
+    allowsMultiple,
+    errorBannerText: errorBanner?.label || null
+  };
+}
+function formatWindowsMultiFileSelection(filePaths) {
+  const clean = filePaths.map((p) => path4.resolve(p));
+  if (clean.length === 1) {
+    return `"${clean[0]}"`;
+  }
+  const dir = path4.dirname(clean[0]);
+  const allSameDir = clean.every((p) => path4.dirname(p) === dir);
+  if (allSameDir) {
+    return clean.map((p) => `"${path4.basename(p)}"`).join(" ");
+  }
+  return clean.map((p) => `"${p}"`).join(" ");
+}
+function verifySavedFileOnDisk(filePath, options) {
+  const resolved = path4.resolve(filePath);
+  try {
+    const stat = fs4.statSync(resolved);
+    if (!stat.isFile()) {
+      return {
+        ok: false,
+        exists: false,
+        sizeBytes: 0,
+        mtimeIso: null,
+        reason: "Target path exists but is not a file."
+      };
+    }
+    const minBytes = options?.minBytes ?? 0;
+    if (stat.size < minBytes) {
+      return {
+        ok: false,
+        exists: true,
+        sizeBytes: stat.size,
+        mtimeIso: stat.mtime.toISOString(),
+        reason: `File size (${stat.size} B) is smaller than expected (${minBytes} B).`
+      };
+    }
+    if (options?.expectedSubstring && stat.size <= 2 * 1024 * 1024) {
+      const content = fs4.readFileSync(resolved, "utf8");
+      if (!content.includes(options.expectedSubstring)) {
+        return {
+          ok: false,
+          exists: true,
+          sizeBytes: stat.size,
+          mtimeIso: stat.mtime.toISOString(),
+          reason: "Saved file content did not contain the expected verification marker."
+        };
+      }
+    }
+    return {
+      ok: true,
+      exists: true,
+      sizeBytes: stat.size,
+      mtimeIso: stat.mtime.toISOString()
+    };
+  } catch {
+    return {
+      ok: false,
+      exists: false,
+      sizeBytes: 0,
+      mtimeIso: null,
+      reason: "File was not found on disk."
+    };
+  }
+}
+async function driveWindowsFileDialog(params) {
+  if (params.mode === "browse_folder") {
+    const dirTarget = (params.targetDirectory || params.filePaths[0] || "").trim();
+    if (!dirTarget) {
+      return {
+        ok: false,
+        mode: params.mode,
+        strategy: "validation",
+        error: "A target directory path is required for browse_folder mode."
+      };
+    }
+    if (isSensitiveFile(dirTarget)) {
+      return {
+        ok: false,
+        mode: params.mode,
+        strategy: "validation",
+        error: "Sensitive credential/secret paths cannot be selected automatically."
+      };
+    }
+  } else {
+    let validation;
+    if (params.mode === "open") {
+      validation = validateUploadFiles(params.filePaths, { accept: params.accept });
+    } else {
+      const rejected = [];
+      if (params.filePaths.length !== 1) {
+        rejected.push({
+          filePath: params.filePaths[0] || "",
+          reason: "Save dialog requires exactly one destination file path."
+        });
+      } else if (!params.filePaths[0] || !params.filePaths[0].trim()) {
+        rejected.push({ filePath: "", reason: "Save destination file path is empty." });
+      } else if (isSensitiveFile(params.filePaths[0])) {
+        rejected.push({
+          filePath: path4.resolve(params.filePaths[0]),
+          reason: "Sensitive credential/secret files cannot be overwritten automatically."
+        });
+      }
+      validation = {
+        ok: rejected.length === 0,
+        validPaths: rejected.length === 0 ? params.filePaths.map((p) => path4.resolve(p)) : [],
+        rejected,
+        totalBytes: 0
+      };
+    }
+    if (!validation.ok) {
+      return {
+        ok: false,
+        mode: params.mode,
+        strategy: "validation",
+        error: validation.rejected[0]?.reason || "One or more target files failed safety or file-type validation."
+      };
+    }
+  }
+  if (!isElectronBridgeConnected()) {
+    return {
+      ok: false,
+      mode: params.mode,
+      strategy: "no_electron",
+      error: "Connect the Windows Electron desktop app to operate native Open/Save/Browse file dialogs."
+    };
+  }
+  const fg = await electronBridgeClient.inspectForegroundWindow();
+  const uia = await electronBridgeClient.queryUiaElements(80);
+  const dialog = detectWindowsFileDialog(fg, uia);
+  if (!dialog.isDialog) {
+    return {
+      ok: false,
+      mode: params.mode,
+      strategy: "uia_inspect",
+      dialogDetected: dialog,
+      error: `No active Windows ${params.mode} dialog detected (foreground: "${fg?.title || "unknown"}").`
+    };
+  }
+  if (dialog.errorBannerText) {
+    return {
+      ok: false,
+      mode: params.mode,
+      strategy: "uia_inspect",
+      dialogDetected: dialog,
+      error: `File dialog reported an error: ${dialog.errorBannerText}`
+    };
+  }
+  const targetDir = params.targetDirectory || (params.filePaths[0] ? path4.dirname(path4.resolve(params.filePaths[0])) : void 0);
+  if (targetDir && (params.targetDirectory || params.filePaths.length > 1 || params.mode === "browse_folder")) {
+    await serializedInputQueue.enqueue("Navigate file dialog address bar", async () => {
+      await electronBridgeClient.keyboardAction({ action: "hotkey", keys: ["alt", "d"] });
+      await new Promise((r) => setTimeout(r, 120));
+      await electronBridgeClient.keyboardAction({ action: "type_text", text: targetDir });
+      await electronBridgeClient.keyboardAction({ action: "press_key", key: "enter" });
+    });
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  const selectedValue = params.mode === "browse_folder" ? path4.resolve(params.targetDirectory || params.filePaths[0] || "") : formatWindowsMultiFileSelection(params.filePaths);
+  await serializedInputQueue.enqueue(`Select file(s) in ${params.mode} dialog`, async () => {
+    if (dialog.fileNameInput) {
+      const cx = Math.round(dialog.fileNameInput.bounds.x + dialog.fileNameInput.bounds.width / 2);
+      const cy = Math.round(dialog.fileNameInput.bounds.y + dialog.fileNameInput.bounds.height / 2);
+      await electronBridgeClient.mouseAction({ action: "click", x: cx, y: cy });
+      await electronBridgeClient.keyboardAction({ action: "hotkey", keys: ["ctrl", "a"] });
+    } else {
+      await electronBridgeClient.keyboardAction({ action: "hotkey", keys: ["alt", "n"] });
+      await electronBridgeClient.keyboardAction({ action: "hotkey", keys: ["ctrl", "a"] });
+    }
+    await electronBridgeClient.keyboardAction({ action: "type_text", text: selectedValue });
+    await new Promise((r) => setTimeout(r, 120));
+    if (dialog.confirmButton) {
+      const bx = Math.round(dialog.confirmButton.bounds.x + dialog.confirmButton.bounds.width / 2);
+      const by = Math.round(dialog.confirmButton.bounds.y + dialog.confirmButton.bounds.height / 2);
+      await electronBridgeClient.mouseAction({ action: "click", x: bx, y: by });
+    } else {
+      await electronBridgeClient.keyboardAction({ action: "press_key", key: "enter" });
+    }
+  });
+  await new Promise((r) => setTimeout(r, 450));
+  const afterFg = await electronBridgeClient.inspectForegroundWindow();
+  const afterUia = await electronBridgeClient.queryUiaElements(40);
+  const afterDialog = detectWindowsFileDialog(afterFg, afterUia);
+  if (afterDialog.errorBannerText) {
+    return {
+      ok: false,
+      mode: params.mode,
+      strategy: "uia_plus_keyboard",
+      selectedValue,
+      dialogDetected: afterDialog,
+      verified: false,
+      error: `Dialog error after selection: ${afterDialog.errorBannerText}`
+    };
+  }
+  let verified = !afterDialog.isDialog;
+  if (params.mode === "save" && params.filePaths[0]) {
+    const diskCheck = verifySavedFileOnDisk(params.filePaths[0], { minBytes: 1 });
+    verified = diskCheck.ok;
+  }
+  return {
+    ok: verified,
+    mode: params.mode,
+    strategy: "uia_plus_keyboard",
+    selectedValue,
+    dialogDetected: afterDialog,
+    verified,
+    error: verified ? void 0 : "Dialog stayed open or target saved file was not verified."
+  };
+}
+async function performDesktopDragAndDrop(params) {
+  if (!isElectronBridgeConnected()) {
+    return {
+      ok: false,
+      error: "Connect the Windows Electron desktop app for native desktop drag-and-drop."
+    };
+  }
+  await serializedInputQueue.enqueue(
+    params.label || "Desktop drag and drop",
+    () => electronBridgeClient.mouseAction({
+      action: "drag_drop",
+      x: Math.round(params.from.x),
+      y: Math.round(params.from.y),
+      toX: Math.round(params.to.x),
+      toY: Math.round(params.to.y)
+    })
+  );
+  return { ok: true };
+}
+
+// server/desktop/playwrightDriver.ts
 var CANDIDATE_BROWSER_PATHS = [
   process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
   "/usr/bin/chromium",
@@ -3335,7 +4019,7 @@ var CANDIDATE_BROWSER_PATHS = [
 function detectChromiumExecutable() {
   for (const candidate of CANDIDATE_BROWSER_PATHS) {
     try {
-      if (fs3.existsSync(candidate)) return candidate;
+      if (fs5.existsSync(candidate)) return candidate;
     } catch {
     }
   }
@@ -3344,15 +4028,19 @@ function detectChromiumExecutable() {
 var PlaywrightDomDriver = class {
   constructor() {
     this.browser = null;
+    this.context = null;
     this.page = null;
+    this.lastTitle = null;
   }
   getStatus() {
     const executablePath = detectChromiumExecutable();
+    const alive = Boolean(this.page && !this.page.isClosed());
     return {
       available: Boolean(executablePath),
       executablePath,
-      activeUrl: this.page && !this.page.isClosed() ? this.page.url() : null,
-      activeTitle: null
+      activeUrl: alive ? this.page.url() : null,
+      activeTitle: alive ? this.lastTitle : null,
+      tabCount: this.context ? this.context.pages().filter((p) => !p.isClosed()).length : 0
     };
   }
   async ensurePage() {
@@ -3368,10 +4056,17 @@ var PlaywrightDomDriver = class {
         headless: true,
         args: ["--no-sandbox", "--disable-dev-shm-usage"]
       });
+      this.context = null;
+      this.page = null;
+    }
+    if (!this.context) {
+      this.context = await this.browser.newContext({
+        viewport: { width: 1280, height: 800 },
+        acceptDownloads: true
+      });
     }
     if (!this.page || this.page.isClosed()) {
-      const ctx = await this.browser.newContext({ viewport: { width: 1280, height: 800 } });
-      this.page = await ctx.newPage();
+      this.page = await this.context.newPage();
     }
     return this.page;
   }
@@ -3386,6 +4081,7 @@ var PlaywrightDomDriver = class {
     const page = await this.ensurePage();
     const res = await page.goto(url, { waitUntil: "domcontentloaded", timeout: 2e4 });
     const title = await page.title();
+    this.lastTitle = title;
     return {
       url: page.url(),
       title,
@@ -3401,23 +4097,23 @@ var PlaywrightDomDriver = class {
     const domNodes = await page.evaluate(() => {
       const nodes = [];
       const candidates = document.querySelectorAll(
-        'a, button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], h1, h2'
+        'a, button, input, textarea, select, iframe, [role="button"], [role="link"], [role="textbox"], [role="menuitem"], h1, h2'
       );
       let count = 0;
       for (const el of candidates) {
-        if (count >= 75) break;
+        if (count >= 90) break;
         const rect = el.getBoundingClientRect();
         if (rect.width < 4 || rect.height < 4) continue;
         const style = window.getComputedStyle(el);
         if (style.display === "none" || style.visibility === "hidden") continue;
         const htmlEl = el;
         const inputEl = el;
-        const label = (el.getAttribute("aria-label") || htmlEl.innerText || inputEl.placeholder || el.getAttribute("name") || el.tagName.toLowerCase()).replace(/\s+/g, " ").trim().slice(0, 90);
+        const label = (el.getAttribute("aria-label") || el.getAttribute("title") || htmlEl.innerText || inputEl.placeholder || el.getAttribute("name") || (inputEl.type === "file" ? `File upload (${inputEl.accept || "*/*"})` : el.tagName.toLowerCase())).replace(/\s+/g, " ").trim().slice(0, 90);
         if (!label) continue;
         const idAttr = el.getAttribute("id");
-        const selector = idAttr ? `#${CSS.escape(idAttr)}` : `${el.tagName.toLowerCase()}`;
+        const selector = idAttr ? `#${CSS.escape(idAttr)}` : inputEl.type === "file" ? 'input[type="file"]' : `${el.tagName.toLowerCase()}`;
         nodes.push({
-          type: el.tagName.toLowerCase(),
+          type: inputEl.type === "file" ? "file_input" : el.tagName.toLowerCase(),
           label,
           x: Math.round(rect.left),
           y: Math.round(rect.top),
@@ -3457,6 +4153,269 @@ var PlaywrightDomDriver = class {
     const page = await this.ensurePage();
     await page.mouse.click(x, y, { button, clickCount });
   }
+  async hoverAndSelectMenu(hoverSelector, targetSelectorOrText, options) {
+    const page = await this.ensurePage();
+    let scope = page;
+    if (options?.frameMatch) {
+      const needle = options.frameMatch.toLowerCase();
+      const frame = page.frames().find((f) => f.name().toLowerCase().includes(needle) || f.url().toLowerCase().includes(needle));
+      if (!frame) throw new Error(`No nested frame matched "${options.frameMatch}".`);
+      scope = frame;
+    }
+    await scope.locator(hoverSelector).first().hover({ timeout: 8e3 });
+    await page.waitForTimeout(250);
+    const bySelector = scope.locator(targetSelectorOrText).first();
+    if (await bySelector.isVisible().catch(() => false)) {
+      await bySelector.click({ timeout: 8e3 });
+    } else {
+      await scope.getByText(targetSelectorOrText, { exact: false }).first().click({ timeout: 8e3 });
+    }
+    this.lastTitle = await page.title().catch(() => this.lastTitle);
+    return { ok: true, url: page.url() };
+  }
+  async inspectFrames() {
+    const page = await this.ensurePage();
+    return page.frames().map((f, index) => ({
+      index,
+      name: f.name(),
+      url: f.url()
+    }));
+  }
+  async clickInFrame(frameMatch, selectorOrText) {
+    const page = await this.ensurePage();
+    const needle = frameMatch.toLowerCase();
+    const frame = page.frames().find((f) => f.name().toLowerCase().includes(needle) || f.url().toLowerCase().includes(needle));
+    if (!frame) {
+      throw new Error(`No nested frame matched "${frameMatch}".`);
+    }
+    const loc = frame.locator(selectorOrText).first();
+    if (await loc.isVisible().catch(() => false)) {
+      await loc.click({ timeout: 8e3 });
+    } else {
+      await frame.getByText(selectorOrText, { exact: false }).first().click({ timeout: 8e3 });
+    }
+    return { ok: true, frameUrl: frame.url() };
+  }
+  async uploadFiles(selector, filePaths, options) {
+    const page = await this.ensurePage();
+    let scope = page;
+    if (options?.frameMatch) {
+      const needle = options.frameMatch.toLowerCase();
+      const frame = page.frames().find((f) => f.name().toLowerCase().includes(needle) || f.url().toLowerCase().includes(needle));
+      if (!frame) {
+        return {
+          ok: false,
+          attachedCount: 0,
+          attachedNames: [],
+          acceptFilter: null,
+          allowsMultiple: false,
+          verifiedSuccessText: false,
+          error: `No nested frame matched "${options.frameMatch}".`
+        };
+      }
+      scope = frame;
+    }
+    const input = scope.locator(selector || 'input[type="file"]').first();
+    const meta = await input.evaluate((el) => {
+      const i = el;
+      return {
+        accept: i.getAttribute("accept"),
+        multiple: Boolean(i.multiple)
+      };
+    });
+    if (filePaths.length > 1 && !meta.multiple) {
+      return {
+        ok: false,
+        attachedCount: 0,
+        attachedNames: [],
+        acceptFilter: meta.accept,
+        allowsMultiple: false,
+        verifiedSuccessText: false,
+        error: "Upload input does not accept multiple files."
+      };
+    }
+    const validation = validateUploadFiles(filePaths, { accept: meta.accept || void 0 });
+    if (!validation.ok) {
+      return {
+        ok: false,
+        attachedCount: 0,
+        attachedNames: [],
+        acceptFilter: meta.accept,
+        allowsMultiple: meta.multiple,
+        verifiedSuccessText: false,
+        error: validation.rejected[0]?.reason || "File upload validation failed."
+      };
+    }
+    await input.setInputFiles(validation.validPaths);
+    const attached = await input.evaluate((el) => {
+      const i = el;
+      return Array.from(i.files || []).map((f) => f.name);
+    });
+    let verifiedSuccessText = false;
+    if (options?.expectedSuccessText) {
+      const timeout = options.timeoutMs || 1e4;
+      try {
+        await scope.getByText(options.expectedSuccessText, { exact: false }).first().waitFor({ state: "visible", timeout });
+        verifiedSuccessText = true;
+      } catch {
+        if (scope !== page) {
+          try {
+            await page.getByText(options.expectedSuccessText, { exact: false }).first().waitFor({ state: "visible", timeout: 2500 });
+            verifiedSuccessText = true;
+          } catch {
+            verifiedSuccessText = false;
+          }
+        }
+      }
+    }
+    const allAttached = attached.length === validation.validPaths.length;
+    const textCheckOk = !options?.expectedSuccessText || verifiedSuccessText;
+    const ok = allAttached && textCheckOk;
+    return {
+      ok,
+      attachedCount: attached.length,
+      attachedNames: attached,
+      acceptFilter: meta.accept,
+      allowsMultiple: meta.multiple,
+      verifiedSuccessText,
+      error: ok ? void 0 : !allAttached ? "Browser input did not retain all selected files." : `Files attached, but expected completion text "${options?.expectedSuccessText}" was not observed.`
+    };
+  }
+  async inspectUploadProgress() {
+    const page = await this.ensurePage();
+    return page.evaluate(() => {
+      const progressBars = [];
+      for (const el of document.querySelectorAll('progress, [role="progressbar"]')) {
+        progressBars.push({
+          label: el.getAttribute("aria-label") || el.tagName.toLowerCase(),
+          value: el.getAttribute("aria-valuenow") || el.getAttribute("value")
+        });
+      }
+      const statusMessages = [];
+      for (const el of document.querySelectorAll('[role="status"], [role="alert"]')) {
+        const txt = el.innerText?.replace(/\s+/g, " ").trim();
+        if (txt) statusMessages.push(txt.slice(0, 140));
+      }
+      return { progressBars, statusMessages: statusMessages.slice(0, 8) };
+    });
+  }
+  async detectAuthOrPermissionPrompt() {
+    const page = await this.ensurePage();
+    const res = await page.evaluate(() => {
+      const signals = [];
+      if (document.querySelector('input[type="password"]')) signals.push("password_login_form");
+      if (document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="2fa" i]')) {
+        signals.push("two_factor_prompt");
+      }
+      const bodyText = (document.body?.innerText || "").toLowerCase().slice(0, 2500);
+      if (/verify you are human|captcha|recaptcha|hcaptcha|cloudflare/.test(bodyText)) {
+        signals.push("captcha_verification");
+      }
+      if (/sign in to continue|log in to continue|session expired/.test(bodyText)) {
+        signals.push("session_auth_required");
+      }
+      return signals;
+    });
+    return {
+      blockedByAuth: res.length > 0,
+      signals: res,
+      url: page.url()
+    };
+  }
+  async scrollLazyLoad(maxSteps = 4, waitMs = 450) {
+    const page = await this.ensurePage();
+    const initialHeight = await page.evaluate(() => document.body.scrollHeight);
+    let current = initialHeight;
+    let stepsExecuted = 0;
+    for (let i = 0; i < Math.min(10, Math.max(1, maxSteps)); i++) {
+      const beforeY = await page.evaluate(() => window.scrollY);
+      await page.mouse.wheel(0, 900);
+      await page.waitForTimeout(120);
+      const afterWheelY = await page.evaluate(() => window.scrollY);
+      if (afterWheelY === beforeY) {
+        await page.evaluate(() => window.scrollBy(0, 900));
+      }
+      stepsExecuted += 1;
+      await page.waitForTimeout(waitMs);
+      const next = await page.evaluate(() => document.body.scrollHeight);
+      if (next > current) {
+        current = next;
+      } else if (i >= 1) {
+        break;
+      }
+    }
+    return {
+      stepsExecuted,
+      initialHeight,
+      finalHeight: current,
+      loadedMore: current > initialHeight
+    };
+  }
+  async listTabs() {
+    await this.ensurePage();
+    const pages = this.context ? this.context.pages().filter((p) => !p.isClosed()) : [];
+    return pages.map((p, index) => ({
+      index,
+      url: p.url(),
+      active: p === this.page
+    }));
+  }
+  async switchTab(index) {
+    await this.ensurePage();
+    const pages = this.context ? this.context.pages().filter((p) => !p.isClosed()) : [];
+    const target = pages[index];
+    if (!target) {
+      throw new Error(`Tab index ${index} does not exist (open tabs: ${pages.length}).`);
+    }
+    this.page = target;
+    await target.bringToFront();
+    this.lastTitle = await target.title().catch(() => null);
+    return { ok: true, url: target.url() };
+  }
+  async clickAndCapturePopup(selector, timeoutMs = 6e3) {
+    const page = await this.ensurePage();
+    const popupPromise = page.waitForEvent("popup", { timeout: timeoutMs }).catch(() => null);
+    await page.locator(selector).first().click({ timeout: 8e3 });
+    const popup = await popupPromise;
+    if (popup) {
+      await popup.waitForLoadState("domcontentloaded", { timeout: 1e4 }).catch(() => void 0);
+      this.page = popup;
+      this.lastTitle = await popup.title().catch(() => null);
+      return { openedPopup: true, url: popup.url() };
+    }
+    return { openedPopup: false, url: page.url() };
+  }
+  async dragAndDrop(sourceSelector, targetSelector) {
+    const page = await this.ensurePage();
+    await page.locator(sourceSelector).first().dragTo(page.locator(targetSelector).first(), { timeout: 8e3 });
+    return { ok: true };
+  }
+  async downloadWithVerification(triggerSelector, targetDir, timeoutMs = 2e4) {
+    const page = await this.ensurePage();
+    fs5.mkdirSync(targetDir, { recursive: true });
+    const downloadPromise = page.waitForEvent("download", { timeout: timeoutMs });
+    await page.locator(triggerSelector).first().click({ timeout: 8e3 });
+    const download = await downloadPromise;
+    const failure = await download.failure();
+    if (failure) {
+      return {
+        ok: false,
+        suggestedFilename: download.suggestedFilename() || void 0,
+        error: `Download failed: ${failure}`
+      };
+    }
+    const safeName = path5.basename(download.suggestedFilename() || `download-${Date.now()}`);
+    const destPath = path5.join(path5.resolve(targetDir), safeName);
+    await download.saveAs(destPath);
+    const check = verifySavedFileOnDisk(destPath, { minBytes: 1 });
+    return {
+      ok: check.ok,
+      filePath: destPath,
+      sizeBytes: check.sizeBytes,
+      suggestedFilename: safeName,
+      error: check.reason
+    };
+  }
   async typeText(text) {
     const page = await this.ensurePage();
     await page.keyboard.type(text, { delay: 12 });
@@ -3473,6 +4432,7 @@ var PlaywrightDomDriver = class {
     if (this.browser) {
       await this.browser.close().catch(() => void 0);
       this.browser = null;
+      this.context = null;
       this.page = null;
     }
   }
@@ -4580,10 +5540,10 @@ async function runUltronRecovery(params) {
 }
 
 // server/desktop/appCatalogue.ts
-import fs4 from "node:fs";
-import path3 from "node:path";
-var CATALOGUE_DIR = path3.resolve(process.cwd(), ".jarvis-data");
-var CATALOGUE_FILE = path3.join(CATALOGUE_DIR, "app-catalogue.json");
+import fs6 from "node:fs";
+import path6 from "node:path";
+var CATALOGUE_DIR = path6.resolve(process.cwd(), ".jarvis-data");
+var CATALOGUE_FILE = path6.join(CATALOGUE_DIR, "app-catalogue.json");
 var DEFAULT_ENTRIES = [
   {
     id: "app_notepad",
@@ -4722,9 +5682,9 @@ var SmartAppCatalogue = class {
     for (const def of DEFAULT_ENTRIES) {
       byId.set(def.id, { ...def, aliases: [...def.aliases], processHints: [...def.processHints], windowTitleHints: [...def.windowTitleHints] });
     }
-    if (this.persistEnabled && fs4.existsSync(this.filePath)) {
+    if (this.persistEnabled && fs6.existsSync(this.filePath)) {
       try {
-        const raw = fs4.readFileSync(this.filePath, "utf8");
+        const raw = fs6.readFileSync(this.filePath, "utf8");
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
           for (const item of parsed) {
@@ -4740,8 +5700,8 @@ var SmartAppCatalogue = class {
   persist() {
     if (!this.persistEnabled) return;
     try {
-      fs4.mkdirSync(path3.dirname(this.filePath), { recursive: true });
-      fs4.writeFileSync(this.filePath, JSON.stringify(this.entries, null, 2), "utf8");
+      fs6.mkdirSync(path6.dirname(this.filePath), { recursive: true });
+      fs6.writeFileSync(this.filePath, JSON.stringify(this.entries, null, 2), "utf8");
     } catch {
     }
   }
@@ -7137,6 +8097,10 @@ function startAutonomousDesktopTask(ai2, goal, options) {
   desktopTasksStore.set(task.id, task);
   pruneDesktopTasksStore();
   activeTaskId = task.id;
+  checkpointTaskStart(
+    process.env.JARVIS_DATA_DIR ? path7.resolve(process.env.JARVIS_DATA_DIR) : process.cwd(),
+    { taskId: task.id, goal: task.goal }
+  );
   orbStateController.handleEvent({
     type: "desktop:action-started",
     operationId: task.id,
@@ -7150,6 +8114,11 @@ function startAutonomousDesktopTask(ai2, goal, options) {
     task.phase = stopped ? "aborted" : "failed";
     task.error = err instanceof Error ? err.message : String(err);
     task.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+    checkpointTaskFinish(
+      process.env.JARVIS_DATA_DIR ? path7.resolve(process.env.JARVIS_DATA_DIR) : process.cwd(),
+      task.id,
+      stopped ? "paused" : "failed"
+    );
     orbStateController.handleEvent(
       stopped ? { type: "desktop:action-cancelled", operationId: task.id, reason: task.error } : { type: "desktop:action-failed", operationId: task.id, error: task.error }
     );
@@ -7247,6 +8216,11 @@ async function runAgentLoop(ai2, task) {
         });
       }
       task.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      checkpointTaskFinish(
+        process.env.JARVIS_DATA_DIR ? path7.resolve(process.env.JARVIS_DATA_DIR) : process.cwd(),
+        task.id,
+        task.status === "completed" ? "completed" : "failed"
+      );
       emitStatusUpdate(task, next.summary);
       return;
     }
@@ -7329,6 +8303,15 @@ async function runAgentLoop(ai2, task) {
         await waitWhilePaused(task);
         task.phase = "act";
         task.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+        checkpointStepStart(
+          process.env.JARVIS_DATA_DIR ? path7.resolve(process.env.JARVIS_DATA_DIR) : process.cwd(),
+          task.id,
+          {
+            stepId: step.id,
+            idempotencyKey: `${next.actionType}:${next.elementId || next.targetAppOrUrl || step.index}`,
+            description: step.title
+          }
+        );
         orbStateController.handleEvent({
           type: "desktop:action-progress",
           operationId: task.id,
@@ -7574,6 +8557,13 @@ async function runAgentLoop(ai2, task) {
         step.status = "completed";
         step.verificationSummary = verifyMsg;
         step.completedAt = (/* @__PURE__ */ new Date()).toISOString();
+        checkpointStepFinish(
+          process.env.JARVIS_DATA_DIR ? path7.resolve(process.env.JARVIS_DATA_DIR) : process.cwd(),
+          task.id,
+          step.id,
+          "completed",
+          verifyMsg
+        );
         stepSucceeded = true;
         emitStatusUpdate(task);
         break;
@@ -7587,6 +8577,13 @@ async function runAgentLoop(ai2, task) {
           activeWindow: snapshot?.activeWindow,
           expectedWindowTitle: next.expectedWindowTitle
         });
+        if (failureKind === "application_not_responding") {
+          const respDiag = classifyResponsiveness({
+            windows: snapshot?.windows || [],
+            targetWindowTitle: next.expectedWindowTitle || snapshot?.activeWindow?.title
+          });
+          lastError = `${lastError} [${respDiag.kind}: ${respDiag.recommendedStrategy}${respDiag.hasUnsavedWorkRisk ? ", unsaved work risk" : ""}]`;
+        }
         const activeBlocker = detectBlockingDialog(snapshot);
         const recovery = await runUltronRecovery({
           stepId: step.id,
@@ -7614,10 +8611,22 @@ async function runAgentLoop(ai2, task) {
       step.status = "failed";
       step.error = lastError;
       step.completedAt = (/* @__PURE__ */ new Date()).toISOString();
+      checkpointStepFinish(
+        process.env.JARVIS_DATA_DIR ? path7.resolve(process.env.JARVIS_DATA_DIR) : process.cwd(),
+        task.id,
+        step.id,
+        "failed",
+        lastError
+      );
       task.status = "failed";
       task.phase = "failed";
       task.error = `Step "${step.title}" failed after recovery check: ${lastError}`;
       task.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      checkpointTaskFinish(
+        process.env.JARVIS_DATA_DIR ? path7.resolve(process.env.JARVIS_DATA_DIR) : process.cwd(),
+        task.id,
+        "failed"
+      );
       orbStateController.handleEvent({
         type: "desktop:action-failed",
         operationId: task.id,
@@ -7627,16 +8636,21 @@ async function runAgentLoop(ai2, task) {
       return;
     }
   }
-  task.status = "completed";
-  task.phase = "completed";
-  task.outcomeSummary = `Reached maximum autonomous step horizon (${MAX_AGENT_STEPS} steps).`;
+  task.status = "failed";
+  task.phase = "failed";
+  task.error = `Reached maximum autonomous step horizon (${MAX_AGENT_STEPS} steps) without verified completion.`;
   task.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  checkpointTaskFinish(
+    process.env.JARVIS_DATA_DIR ? path7.resolve(process.env.JARVIS_DATA_DIR) : process.cwd(),
+    task.id,
+    "failed"
+  );
   orbStateController.handleEvent({
-    type: "desktop:action-completed",
+    type: "desktop:action-failed",
     operationId: task.id,
-    detail: task.outcomeSummary
+    error: task.error
   });
-  emitStatusUpdate(task, task.outcomeSummary);
+  emitStatusUpdate(task, task.error);
 }
 function listDesktopTasks() {
   return Array.from(desktopTasksStore.values()).sort(
@@ -8295,9 +9309,9 @@ function stopProactiveMonitor() {
 }
 
 // server/desktop/fileManager.ts
-import fs5 from "node:fs";
+import fs7 from "node:fs";
 import os2 from "node:os";
-import path4 from "node:path";
+import path8 from "node:path";
 var BLOCKED_NAME_RE = /(^\.env(\.|$)|id_rsa|id_ed25519|\.pem$|\.key$|\.pfx$|credentials\.json|secrets\.json|cookies\.sqlite|login data)/i;
 var BLOCKED_SYSTEM_PATH_RE = /(^|[\\/])(windows|system32|syswow64|program files|program files \(x86\)|programdata|recovery|boot|\.ssh|\.gnupg|\.aws|\.azure)([\\/]|$)/i;
 var MAX_READ_BYTES = 256 * 1024;
@@ -8307,16 +9321,16 @@ function getDefaultSafeFileRoots() {
   const home = os2.homedir();
   const candidates = [
     process.cwd(),
-    path4.join(home, "Desktop"),
-    path4.join(home, "Documents"),
-    path4.join(home, "Downloads"),
-    path4.join(home, "Pictures"),
-    path4.join(home, "Music"),
-    path4.join(home, "Videos")
+    path8.join(home, "Desktop"),
+    path8.join(home, "Documents"),
+    path8.join(home, "Downloads"),
+    path8.join(home, "Pictures"),
+    path8.join(home, "Music"),
+    path8.join(home, "Videos")
   ];
   const unique = /* @__PURE__ */ new Set();
   for (const dir of candidates) {
-    const resolved = path4.resolve(dir);
+    const resolved = path8.resolve(dir);
     unique.add(resolved);
   }
   return Array.from(unique);
@@ -8325,8 +9339,8 @@ function resolveSafeUserPath(rawPath, allowedRoots = getDefaultSafeFileRoots()) 
   const input = String(rawPath || "").trim();
   if (!input) return { ok: false, error: "File path is required." };
   if (input.includes("\0")) return { ok: false, error: "Invalid null byte in path." };
-  const resolved = path4.resolve(input);
-  const basename = path4.basename(resolved);
+  const resolved = path8.resolve(input);
+  const basename = path8.basename(resolved);
   if (BLOCKED_NAME_RE.test(basename)) {
     return {
       ok: false,
@@ -8340,8 +9354,8 @@ function resolveSafeUserPath(rawPath, allowedRoots = getDefaultSafeFileRoots()) 
     };
   }
   for (const root of allowedRoots) {
-    const normRoot = path4.resolve(root);
-    const rootWithSep = normRoot.endsWith(path4.sep) ? normRoot : normRoot + path4.sep;
+    const normRoot = path8.resolve(root);
+    const rootWithSep = normRoot.endsWith(path8.sep) ? normRoot : normRoot + path8.sep;
     if (resolved === normRoot || resolved.startsWith(rootWithSep)) {
       return { ok: true, resolved, root: normRoot };
     }
@@ -8380,9 +9394,9 @@ function executeFileManagerOperation(input, options) {
   try {
     switch (op) {
       case "get_file_info": {
-        const st = fs5.statSync(target);
+        const st = fs7.statSync(target);
         const info = {
-          name: path4.basename(target),
+          name: path8.basename(target),
           path: target,
           isDirectory: st.isDirectory(),
           sizeBytes: st.size,
@@ -8391,13 +9405,13 @@ function executeFileManagerOperation(input, options) {
         return { ok: true, operation: op, data: info };
       }
       case "list_directory": {
-        const entries = fs5.readdirSync(target, { withFileTypes: true }).slice(0, 200);
+        const entries = fs7.readdirSync(target, { withFileTypes: true }).slice(0, 200);
         const out = [];
         for (const ent of entries) {
           if (BLOCKED_NAME_RE.test(ent.name)) continue;
-          const full = path4.join(target, ent.name);
+          const full = path8.join(target, ent.name);
           try {
-            const st = fs5.statSync(full);
+            const st = fs7.statSync(full);
             out.push({
               name: ent.name,
               path: full,
@@ -8420,7 +9434,7 @@ function executeFileManagerOperation(input, options) {
           if (depth > maxDepth || matches.length >= MAX_FIND_RESULTS) return;
           let ents = [];
           try {
-            ents = fs5.readdirSync(dir, { withFileTypes: true });
+            ents = fs7.readdirSync(dir, { withFileTypes: true });
           } catch {
             return;
           }
@@ -8428,10 +9442,10 @@ function executeFileManagerOperation(input, options) {
             if (matches.length >= MAX_FIND_RESULTS) break;
             if (BLOCKED_NAME_RE.test(ent.name)) continue;
             if (ent.isDirectory() && skipDirs.has(ent.name)) continue;
-            const full = path4.join(dir, ent.name);
+            const full = path8.join(dir, ent.name);
             if (ent.name.toLowerCase().includes(q)) {
               try {
-                const st = fs5.statSync(full);
+                const st = fs7.statSync(full);
                 matches.push({
                   name: ent.name,
                   path: full,
@@ -8449,7 +9463,7 @@ function executeFileManagerOperation(input, options) {
         return { ok: true, operation: op, data: { root: target, query: q, matches } };
       }
       case "read_text_file": {
-        const st = fs5.statSync(target);
+        const st = fs7.statSync(target);
         if (st.isDirectory()) return { ok: false, operation: op, error: "Path is a directory, not a file." };
         if (st.size > MAX_READ_BYTES) {
           return {
@@ -8458,11 +9472,11 @@ function executeFileManagerOperation(input, options) {
             error: `File exceeds ${MAX_READ_BYTES / 1024} KB safe read limit.`
           };
         }
-        const content = fs5.readFileSync(target, "utf8");
+        const content = fs7.readFileSync(target, "utf8");
         return { ok: true, operation: op, data: { path: target, sizeBytes: st.size, content } };
       }
       case "create_folder": {
-        fs5.mkdirSync(target, { recursive: true });
+        fs7.mkdirSync(target, { recursive: true });
         return { ok: true, operation: op, data: { created: target } };
       }
       case "write_file": {
@@ -8474,8 +9488,8 @@ function executeFileManagerOperation(input, options) {
             error: `Content exceeds ${MAX_WRITE_BYTES / 1024} KB safe write limit.`
           };
         }
-        fs5.mkdirSync(path4.dirname(target), { recursive: true });
-        fs5.writeFileSync(target, content, "utf8");
+        fs7.mkdirSync(path8.dirname(target), { recursive: true });
+        fs7.writeFileSync(target, content, "utf8");
         return {
           ok: true,
           operation: op,
@@ -8485,22 +9499,22 @@ function executeFileManagerOperation(input, options) {
       case "copy_path": {
         const dstCheck = resolveSafeUserPath(input.destinationPath || "", roots);
         if (!dstCheck.ok) return { ok: false, operation: op, error: dstCheck.error };
-        fs5.mkdirSync(path4.dirname(dstCheck.resolved), { recursive: true });
-        fs5.cpSync(target, dstCheck.resolved, { recursive: true });
+        fs7.mkdirSync(path8.dirname(dstCheck.resolved), { recursive: true });
+        fs7.cpSync(target, dstCheck.resolved, { recursive: true });
         return { ok: true, operation: op, data: { from: target, to: dstCheck.resolved } };
       }
       case "move_path": {
         const dstCheck = resolveSafeUserPath(input.destinationPath || "", roots);
         if (!dstCheck.ok) return { ok: false, operation: op, error: dstCheck.error };
-        fs5.mkdirSync(path4.dirname(dstCheck.resolved), { recursive: true });
-        fs5.renameSync(target, dstCheck.resolved);
+        fs7.mkdirSync(path8.dirname(dstCheck.resolved), { recursive: true });
+        fs7.renameSync(target, dstCheck.resolved);
         return { ok: true, operation: op, data: { from: target, to: dstCheck.resolved } };
       }
       case "delete_path": {
-        const trashDir = path4.join(targetCheck.root, ".jarvis-trash");
-        fs5.mkdirSync(trashDir, { recursive: true });
-        const trashTarget = path4.join(trashDir, `${Date.now()}_${path4.basename(target)}`);
-        fs5.renameSync(target, trashTarget);
+        const trashDir = path8.join(targetCheck.root, ".jarvis-trash");
+        fs7.mkdirSync(trashDir, { recursive: true });
+        const trashTarget = path8.join(trashDir, `${Date.now()}_${path8.basename(target)}`);
+        fs7.renameSync(target, trashTarget);
         return {
           ok: true,
           operation: op,
@@ -8521,8 +9535,8 @@ function executeFileManagerOperation(input, options) {
 
 // server/workspaceCoder.ts
 import { execFile as execFile2 } from "node:child_process";
-import fs6 from "node:fs";
-import path5 from "node:path";
+import fs8 from "node:fs";
+import path9 from "node:path";
 import { promisify as promisify2 } from "node:util";
 var execFileAsync2 = promisify2(execFile2);
 var SKIP_DIRS = /* @__PURE__ */ new Set(["node_modules", ".git", "dist", "dist-server", ".backups", ".jarvis-trash"]);
@@ -8537,24 +9551,24 @@ function resolveProjectFilePath(relativeOrAbsPath, projectRoot = process.cwd()) 
   const input = String(relativeOrAbsPath || "").trim();
   if (!input) return { ok: false, error: "File path is required." };
   if (input.includes("\0")) return { ok: false, error: "Invalid null byte in path." };
-  const rootResolved = path5.resolve(projectRoot);
-  const rootWithSep = rootResolved.endsWith(path5.sep) ? rootResolved : rootResolved + path5.sep;
-  const resolved = path5.resolve(rootResolved, input);
+  const rootResolved = path9.resolve(projectRoot);
+  const rootWithSep = rootResolved.endsWith(path9.sep) ? rootResolved : rootResolved + path9.sep;
+  const resolved = path9.resolve(rootResolved, input);
   if (resolved !== rootResolved && !resolved.startsWith(rootWithSep)) {
     return { ok: false, error: "Path escapes project workspace root." };
   }
-  const rel = path5.relative(rootResolved, resolved);
-  const parts = rel.split(path5.sep).filter(Boolean);
+  const rel = path9.relative(rootResolved, resolved);
+  const parts = rel.split(path9.sep).filter(Boolean);
   if (parts.some((p) => p === ".git" || p === "node_modules")) {
     return { ok: false, error: "Access to .git or node_modules is blocked." };
   }
-  if (BLOCKED_FILE_RE.test(path5.basename(resolved))) {
+  if (BLOCKED_FILE_RE.test(path9.basename(resolved))) {
     return { ok: false, error: "Access to sensitive secret or .env files is blocked." };
   }
   return { ok: true, resolved, relative: rel || "." };
 }
 function inspectProjectTree(options) {
-  const root = path5.resolve(options?.projectRoot || process.cwd());
+  const root = path9.resolve(options?.projectRoot || process.cwd());
   const maxDepth = Math.max(1, Math.min(5, Number(options?.maxDepth ?? 3)));
   const entries = [];
   let truncated = false;
@@ -8565,7 +9579,7 @@ function inspectProjectTree(options) {
     }
     let list = [];
     try {
-      list = fs6.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      list = fs8.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     } catch {
       return;
     }
@@ -8576,14 +9590,14 @@ function inspectProjectTree(options) {
       }
       if (ent.isDirectory() && SKIP_DIRS.has(ent.name)) continue;
       if (BLOCKED_FILE_RE.test(ent.name)) continue;
-      const full = path5.join(dir, ent.name);
-      const rel = path5.relative(root, full).replace(/\\/g, "/");
+      const full = path9.join(dir, ent.name);
+      const rel = path9.relative(root, full).replace(/\\/g, "/");
       if (ent.isDirectory()) {
         entries.push({ path: rel, type: "dir" });
         walk(full, depth + 1);
       } else {
         try {
-          const st = fs6.statSync(full);
+          const st = fs8.statSync(full);
           entries.push({ path: rel, type: "file", sizeBytes: st.size });
         } catch {
           entries.push({ path: rel, type: "file" });
@@ -8605,7 +9619,7 @@ function readProjectFiles(paths, projectRoot = process.cwd()) {
       continue;
     }
     try {
-      const st = fs6.statSync(check.resolved);
+      const st = fs8.statSync(check.resolved);
       if (st.isDirectory()) {
         out.push({ path: check.relative, error: "Path is a directory." });
         continue;
@@ -8614,7 +9628,7 @@ function readProjectFiles(paths, projectRoot = process.cwd()) {
         out.push({ path: check.relative, error: "File exceeds safe read budget." });
         continue;
       }
-      const content = fs6.readFileSync(check.resolved, "utf8");
+      const content = fs8.readFileSync(check.resolved, "utf8");
       totalRead += st.size;
       out.push({ path: check.relative.replace(/\\/g, "/"), content, sizeBytes: st.size });
     } catch (err) {
@@ -8626,7 +9640,7 @@ function readProjectFiles(paths, projectRoot = process.cwd()) {
 function searchProjectCode(query, options) {
   const q = String(query || "").trim();
   if (!q) return { query: "", hits: [] };
-  const root = path5.resolve(options?.projectRoot || process.cwd());
+  const root = path9.resolve(options?.projectRoot || process.cwd());
   const caseSensitive = Boolean(options?.caseSensitive);
   const needle = caseSensitive ? q : q.toLowerCase();
   const maxHits = Math.max(1, Math.min(MAX_SEARCH_HITS, Number(options?.maxHits ?? 40)));
@@ -8636,7 +9650,7 @@ function searchProjectCode(query, options) {
     if (hits.length >= maxHits) return;
     let ents = [];
     try {
-      ents = fs6.readdirSync(dir, { withFileTypes: true });
+      ents = fs8.readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
@@ -8644,22 +9658,22 @@ function searchProjectCode(query, options) {
       if (hits.length >= maxHits) break;
       if (ent.isDirectory() && SKIP_DIRS.has(ent.name)) continue;
       if (BLOCKED_FILE_RE.test(ent.name)) continue;
-      const full = path5.join(dir, ent.name);
+      const full = path9.join(dir, ent.name);
       if (ent.isDirectory()) {
         walk(full);
         continue;
       }
-      if (!textExt.has(path5.extname(ent.name).toLowerCase())) continue;
+      if (!textExt.has(path9.extname(ent.name).toLowerCase())) continue;
       try {
-        const st = fs6.statSync(full);
+        const st = fs8.statSync(full);
         if (st.size > 256 * 1024) continue;
-        const lines = fs6.readFileSync(full, "utf8").split(/\r?\n/);
+        const lines = fs8.readFileSync(full, "utf8").split(/\r?\n/);
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i];
           const hay = caseSensitive ? line : line.toLowerCase();
           if (hay.includes(needle)) {
             hits.push({
-              path: path5.relative(root, full).replace(/\\/g, "/"),
+              path: path9.relative(root, full).replace(/\\/g, "/"),
               line: i + 1,
               text: line.trim().slice(0, 180)
             });
@@ -8691,15 +9705,15 @@ function editProjectFileWithBackup(input, projectRoot = process.cwd()) {
   }
   try {
     let backupPath = null;
-    if (fs6.existsSync(check.resolved)) {
-      const backupDir = path5.join(path5.resolve(projectRoot), ".backups", "coder");
-      fs6.mkdirSync(backupDir, { recursive: true });
+    if (fs8.existsSync(check.resolved)) {
+      const backupDir = path9.join(path9.resolve(projectRoot), ".backups", "coder");
+      fs8.mkdirSync(backupDir, { recursive: true });
       const safeName = check.relative.replace(/[\\/]/g, "__");
-      backupPath = path5.join(backupDir, `${Date.now()}_${safeName}`);
-      fs6.copyFileSync(check.resolved, backupPath);
+      backupPath = path9.join(backupDir, `${Date.now()}_${safeName}`);
+      fs8.copyFileSync(check.resolved, backupPath);
     }
-    fs6.mkdirSync(path5.dirname(check.resolved), { recursive: true });
-    fs6.writeFileSync(check.resolved, newContent, "utf8");
+    fs8.mkdirSync(path9.dirname(check.resolved), { recursive: true });
+    fs8.writeFileSync(check.resolved, newContent, "utf8");
     return {
       ok: true,
       path: check.relative.replace(/\\/g, "/"),
@@ -8725,7 +9739,7 @@ async function runProjectCheck(kind, projectRoot = process.cwd()) {
   const args = kind === "test" ? ["test"] : ["run", kind];
   try {
     const { stdout, stderr } = await execFileAsync2(npmCmd, args, {
-      cwd: path5.resolve(projectRoot),
+      cwd: path9.resolve(projectRoot),
       timeout: 6e4,
       maxBuffer: 8 * 1024 * 1024
     });
@@ -8865,8 +9879,8 @@ async function unfreezeScreenState(options) {
 }
 
 // server/desktop/voicePcActions.ts
-import fs7 from "node:fs";
-import path6 from "node:path";
+import fs9 from "node:fs";
+import path10 from "node:path";
 var SUPPORTED_TEXT_EXTENSIONS = /* @__PURE__ */ new Set([
   ".txt",
   ".md",
@@ -8924,14 +9938,14 @@ function readDocumentFast(filePath, options) {
     return { ok: false, durationMs: Date.now() - t0, error: check.error };
   }
   try {
-    const st = fs7.statSync(check.resolved);
+    const st = fs9.statSync(check.resolved);
     if (st.isDirectory()) {
       return { ok: false, durationMs: Date.now() - t0, error: "Target path is a directory, not a document." };
     }
     if (st.size > 2 * 1024 * 1024) {
       return { ok: false, durationMs: Date.now() - t0, error: "Document exceeds the 2 MB fast-read limit." };
     }
-    const ext = path6.extname(check.resolved).toLowerCase();
+    const ext = path10.extname(check.resolved).toLowerCase();
     if (ext && !SUPPORTED_TEXT_EXTENSIONS.has(ext)) {
       return {
         ok: false,
@@ -8940,7 +9954,7 @@ function readDocumentFast(filePath, options) {
         error: `Fast direct reading supports text/code/markdown/CSV/JSON files (${ext} requires opening the app or OCR).`
       };
     }
-    const raw = fs7.readFileSync(check.resolved, "utf8");
+    const raw = fs9.readFileSync(check.resolved, "utf8");
     const maxChars = Math.max(200, Math.min(2e4, Number(options?.maxChars ?? 6e3)));
     const truncated = raw.length > maxChars;
     const content = truncated ? raw.slice(0, maxChars) : raw;
@@ -8999,13 +10013,13 @@ async function findAndOpenProjectFolder(query, options) {
     if (depth > maxDepth || matches.length >= 40) return;
     let ents = [];
     try {
-      ents = fs7.readdirSync(dir, { withFileTypes: true });
+      ents = fs9.readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
     for (const ent of ents) {
       if (!ent.isDirectory() || skip.has(ent.name) || ent.name.startsWith(".")) continue;
-      const full = path6.join(dir, ent.name);
+      const full = path10.join(dir, ent.name);
       if (seen.has(full)) continue;
       const sc = scoreName(ent.name);
       if (sc > 0) {
@@ -9016,11 +10030,11 @@ async function findAndOpenProjectFolder(query, options) {
     }
   };
   for (const root of roots) {
-    if (fs7.existsSync(root)) {
-      const baseScore = scoreName(path6.basename(root));
+    if (fs9.existsSync(root)) {
+      const baseScore = scoreName(path10.basename(root));
       if (baseScore > 0 && !seen.has(root)) {
         seen.add(root);
-        matches.push({ name: path6.basename(root), path: root, score: baseScore });
+        matches.push({ name: path10.basename(root), path: root, score: baseScore });
       }
       walk(root, 1);
     }
@@ -9146,10 +10160,10 @@ async function executeCloseUnnecessaryWindows(options) {
 // server/desktop/systemOps.ts
 import { execFile as execFile3 } from "node:child_process";
 import dns from "node:dns/promises";
-import fs8 from "node:fs";
+import fs10 from "node:fs";
 import net from "node:net";
 import os3 from "node:os";
-import path7 from "node:path";
+import path11 from "node:path";
 import { promisify as promisify3 } from "node:util";
 var execFileAsync3 = promisify3(execFile3);
 var SAFE_HOSTNAME_RE = /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$|^localhost$/;
@@ -9382,7 +10396,7 @@ function parseDelimitedLine(line, delimiter) {
 function analyzeSpreadsheetCsv(filePath, options) {
   const check = resolveSafeUserPath(filePath, options?.allowedRoots || getDefaultSafeFileRoots());
   if (!check.ok) return { ok: false, error: check.error };
-  const ext = path7.extname(check.resolved).toLowerCase();
+  const ext = path11.extname(check.resolved).toLowerCase();
   if (ext !== ".csv" && ext !== ".tsv") {
     return {
       ok: false,
@@ -9390,11 +10404,11 @@ function analyzeSpreadsheetCsv(filePath, options) {
     };
   }
   try {
-    const st = fs8.statSync(check.resolved);
+    const st = fs10.statSync(check.resolved);
     if (st.size > 4 * 1024 * 1024) {
       return { ok: false, error: "Spreadsheet exceeds 4 MB safe analysis limit." };
     }
-    const raw = fs8.readFileSync(check.resolved, "utf8");
+    const raw = fs10.readFileSync(check.resolved, "utf8");
     const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
     if (lines.length === 0) {
       return { ok: true, path: check.resolved, columns: [], rowCount: 0, numericStats: {}, preview: [], summary: "Spreadsheet is empty." };
@@ -9459,11 +10473,11 @@ function inspectPdfBasic(filePath, options) {
   const check = resolveSafeUserPath(filePath, options?.allowedRoots || getDefaultSafeFileRoots());
   if (!check.ok) return { ok: false, error: check.error };
   try {
-    const st = fs8.statSync(check.resolved);
+    const st = fs10.statSync(check.resolved);
     if (st.size > 12 * 1024 * 1024) {
       return { ok: false, error: "PDF exceeds 12 MB quick-inspection limit." };
     }
-    const buf = fs8.readFileSync(check.resolved);
+    const buf = fs10.readFileSync(check.resolved);
     const header = buf.subarray(0, 8).toString("latin1");
     const isValidPdfHeader = header.startsWith("%PDF-");
     if (!isValidPdfHeader) {
@@ -9504,11 +10518,11 @@ function planFolderOrganization(folderPath, options) {
     return { ok: false, moves: [], byCategory: {}, skipped: [], error: check.error };
   }
   try {
-    const st = fs8.statSync(check.resolved);
+    const st = fs10.statSync(check.resolved);
     if (!st.isDirectory()) {
       return { ok: false, moves: [], byCategory: {}, skipped: [], error: "Target path is not a folder." };
     }
-    const entries = fs8.readdirSync(check.resolved, { withFileTypes: true }).slice(0, 500);
+    const entries = fs10.readdirSync(check.resolved, { withFileTypes: true }).slice(0, 500);
     const moves = [];
     const byCategory = {};
     const skipped = [];
@@ -9518,10 +10532,10 @@ function planFolderOrganization(folderPath, options) {
         skipped.push(ent.name);
         continue;
       }
-      const ext = path7.extname(ent.name).toLowerCase();
+      const ext = path11.extname(ent.name).toLowerCase();
       const category = CATEGORY_BY_EXT[ext] || "Other";
-      const from = path7.join(check.resolved, ent.name);
-      const to = path7.join(check.resolved, category, ent.name);
+      const from = path11.join(check.resolved, ent.name);
+      const to = path11.join(check.resolved, category, ent.name);
       moves.push({ from, to, fileName: ent.name, category });
       byCategory[category] = (byCategory[category] || 0) + 1;
     }
@@ -9570,23 +10584,23 @@ function executeFolderOrganization(folderPath, options) {
   }
   const completed = [];
   for (const m of plan.moves) {
-    const destDir = path7.dirname(m.to);
-    fs8.mkdirSync(destDir, { recursive: true });
+    const destDir = path11.dirname(m.to);
+    fs10.mkdirSync(destDir, { recursive: true });
     let dest = m.to;
-    if (fs8.existsSync(dest)) {
-      const ext = path7.extname(m.fileName);
-      const stem = path7.basename(m.fileName, ext);
+    if (fs10.existsSync(dest)) {
+      const ext = path11.extname(m.fileName);
+      const stem = path11.basename(m.fileName, ext);
       let n = 1;
-      while (fs8.existsSync(dest) && n < 200) {
-        dest = path7.join(destDir, `${stem}_${n}${ext}`);
+      while (fs10.existsSync(dest) && n < 200) {
+        dest = path11.join(destDir, `${stem}_${n}${ext}`);
         n += 1;
       }
     }
-    fs8.renameSync(m.from, dest);
+    fs10.renameSync(m.from, dest);
     completed.push({ ...m, to: dest });
   }
-  const manifestPath = path7.join(plan.folder, ".jarvis-organize-manifest.json");
-  fs8.writeFileSync(
+  const manifestPath = path11.join(plan.folder, ".jarvis-organize-manifest.json");
+  fs10.writeFileSync(
     manifestPath,
     JSON.stringify({ organizedAt: (/* @__PURE__ */ new Date()).toISOString(), moves: completed }, null, 2),
     "utf8"
@@ -9601,9 +10615,12 @@ function executeFolderOrganization(folderPath, options) {
   };
 }
 
+// server/desktop/modularToolHub.ts
+import path12 from "node:path";
+
 // server/desktop/pcDiscovery.ts
 import { execFile as execFile4 } from "node:child_process";
-import fs9 from "node:fs";
+import fs11 from "node:fs";
 import os4 from "node:os";
 import { promisify as promisify4 } from "node:util";
 var execFileAsync4 = promisify4(execFile4);
@@ -9630,7 +10647,7 @@ function getLocalStorageInfo() {
   const drives = [];
   const rootPath = process.platform === "win32" ? "C:\\" : "/";
   try {
-    const stat = fs9.statfsSync(rootPath);
+    const stat = fs11.statfsSync(rootPath);
     const total = stat.blocks * stat.bsize / 1024 ** 3;
     const free = stat.bavail * stat.bsize / 1024 ** 3;
     drives.push({
@@ -9751,6 +10768,217 @@ async function discoverPcFeatures(skillsRootDir) {
   };
 }
 
+// server/desktop/unfamiliarUiAnalyzer.ts
+import crypto from "node:crypto";
+var COMMON_SHORTCUTS = {
+  file_dialog: [
+    { action: "Focus address bar", shortcut: "Alt+D" },
+    { action: "Focus file name box", shortcut: "Alt+N" },
+    { action: "Confirm selection", shortcut: "Enter" },
+    { action: "Cancel dialog", shortcut: "Escape" }
+  ],
+  browser: [
+    { action: "Focus URL bar", shortcut: "Ctrl+L" },
+    { action: "New tab", shortcut: "Ctrl+T" },
+    { action: "Close tab", shortcut: "Ctrl+W" },
+    { action: "Find on page", shortcut: "Ctrl+F" }
+  ],
+  editor: [
+    { action: "Save file", shortcut: "Ctrl+S" },
+    { action: "Find text", shortcut: "Ctrl+F" },
+    { action: "Command palette / menu", shortcut: "Alt" },
+    { action: "Undo", shortcut: "Ctrl+Z" }
+  ],
+  spreadsheet: [
+    { action: "Save workbook", shortcut: "Ctrl+S" },
+    { action: "Find cell", shortcut: "Ctrl+F" },
+    { action: "Go to cell", shortcut: "Ctrl+G" }
+  ],
+  terminal: [
+    { action: "Interrupt running command", shortcut: "Ctrl+C" },
+    { action: "Clear output", shortcut: "Ctrl+L" }
+  ],
+  settings_panel: [
+    { action: "Search settings", shortcut: "Ctrl+F" },
+    { action: "Next control", shortcut: "Tab" }
+  ],
+  modal_dialog: [
+    { action: "Dismiss modal safely", shortcut: "Escape" },
+    { action: "Cycle buttons", shortcut: "Tab" }
+  ],
+  generic_app: [
+    { action: "Open menu bar", shortcut: "Alt" },
+    { action: "Find", shortcut: "Ctrl+F" },
+    { action: "Save", shortcut: "Ctrl+S" },
+    { action: "Navigate controls", shortcut: "Tab" }
+  ]
+};
+function classifyArchetype(windowInfo, elements = []) {
+  const title = (windowInfo?.title || "").toLowerCase();
+  const proc = (windowInfo?.processName || "").toLowerCase();
+  if (/\b(open|save as|save file|browse for folder|choose file|select folder)\b/.test(title)) {
+    return "file_dialog";
+  }
+  if (/(chrome|msedge|edge|firefox|brave|opera|arc)/.test(proc) || /(chrome|edge|firefox)/.test(title)) {
+    return "browser";
+  }
+  if (/(powershell|cmd\.exe|windowsterminal|wt\.exe|bash|terminal)/.test(proc) || /powershell|terminal|command prompt/.test(title)) {
+    return "terminal";
+  }
+  if (/(excel|calc|sheets)/.test(proc) || /(excel|spreadsheet|\.csv|\.xlsx)/.test(title)) {
+    return "spreadsheet";
+  }
+  if (/(code|notepad|word|winword|sublime|rider|pycharm)/.test(proc) || /(notepad|visual studio|word)/.test(title)) {
+    return "editor";
+  }
+  if (/(settings|control panel|systemsettings)/.test(proc) || /settings|control panel/.test(title)) {
+    return "settings_panel";
+  }
+  const hasOkCancel = elements.some((e) => /^(ok|yes|confirm)$/i.test(e.label.trim())) && elements.some((e) => /^(cancel|no|close)$/i.test(e.label.trim()));
+  if (hasOkCancel && elements.length <= 18) return "modal_dialog";
+  return "generic_app";
+}
+function classifyRegion(bounds, viewportW, viewportH) {
+  const cx = bounds.x + bounds.width / 2;
+  const cy = bounds.y + bounds.height / 2;
+  if (cy < viewportH * 0.14) return "top_bar";
+  if (cy > viewportH * 0.86) return "bottom_bar";
+  if (cx < viewportW * 0.22) return "left_nav";
+  if (cx > viewportW * 0.78) return "right_panel";
+  return "main_canvas";
+}
+function computeLayoutFingerprint(elements) {
+  const signature = elements.slice(0, 60).map((e) => `${e.type}:${e.label.trim().toLowerCase().slice(0, 30)}`).sort().join("|");
+  return crypto.createHash("sha1").update(signature).digest("hex").slice(0, 12);
+}
+function analyzeUnfamiliarUi(params) {
+  const vw = Math.max(320, params.viewportWidth || params.windowInfo?.bounds?.width || 1280);
+  const vh = Math.max(240, params.viewportHeight || params.windowInfo?.bounds?.height || 720);
+  const archetype = classifyArchetype(params.windowInfo, params.elements);
+  const sourcesSet = /* @__PURE__ */ new Set();
+  const controlsByRegion = {
+    top_bar: [],
+    left_nav: [],
+    main_canvas: [],
+    right_panel: [],
+    bottom_bar: []
+  };
+  const groundedControls = [];
+  const detectedMenus = [];
+  const warnings = [];
+  for (const el of params.elements) {
+    if (!el || !el.label || !el.bounds || el.bounds.width <= 0 || el.bounds.height <= 0) {
+      continue;
+    }
+    sourcesSet.add(el.source);
+    const region = classifyRegion(el.bounds, vw, vh);
+    const ctrl = {
+      elementId: el.id,
+      label: el.label.trim().slice(0, 100),
+      type: el.type,
+      source: el.source,
+      confidence: el.confidence,
+      region,
+      bounds: el.bounds,
+      center: {
+        x: Math.round(el.bounds.x + el.bounds.width / 2),
+        y: Math.round(el.bounds.y + el.bounds.height / 2)
+      },
+      focused: Boolean(el.focused),
+      enabled: el.enabled !== false
+    };
+    groundedControls.push(ctrl);
+    controlsByRegion[region].push(ctrl);
+    if (/menu|tab/i.test(el.type) || region === "top_bar" && /^(file|edit|view|insert|format|tools|window|help|settings|history|bookmarks)$/i.test(
+      ctrl.label
+    )) {
+      detectedMenus.push(ctrl.label);
+    }
+  }
+  const layoutFingerprint = computeLayoutFingerprint(params.elements);
+  const layoutChanged = Boolean(
+    params.previousFingerprint && params.previousFingerprint !== layoutFingerprint
+  );
+  if (layoutChanged) {
+    warnings.push(
+      "Interface layout changed since the previous observation \u2014 stale coordinates invalidated."
+    );
+  }
+  if (groundedControls.length === 0) {
+    warnings.push(
+      "No grounded controls detected from UIA/DOM/OCR. Do not guess clicks \u2014 run OCR/Vision refresh or use keyboard navigation."
+    );
+  }
+  return {
+    windowTitle: params.windowInfo?.title || "Unknown Window",
+    processName: params.windowInfo?.processName || "unknown",
+    archetype,
+    layoutFingerprint,
+    layoutChanged,
+    controlCount: groundedControls.length,
+    sourcesUsed: Array.from(sourcesSet),
+    controlsByRegion,
+    detectedMenus: Array.from(new Set(detectedMenus)).slice(0, 20),
+    suggestedShortcuts: COMMON_SHORTCUTS[archetype],
+    groundedControls,
+    warnings
+  };
+}
+function resolveGroundedControl(layoutMap, query, options) {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) {
+    return {
+      found: false,
+      control: null,
+      alternatives: [],
+      reason: "Empty control query.",
+      suggestedNextAction: "ask_user"
+    };
+  }
+  const pool = layoutMap.groundedControls.filter(
+    (c) => options?.requireEnabled === false || c.enabled
+  );
+  const scored = [];
+  const tokens = q.split(/\s+/).filter(Boolean);
+  for (const ctrl of pool) {
+    const label = ctrl.label.toLowerCase();
+    let score = 0;
+    if (label === q) score += 100;
+    else if (label.includes(q)) score += 65;
+    else {
+      const hits = tokens.filter((t) => label.includes(t)).length;
+      if (hits === 0) continue;
+      score += Math.round(hits / tokens.length * 50);
+    }
+    if (options?.preferredTypes && options.preferredTypes.some((t) => ctrl.type.toLowerCase().includes(t.toLowerCase()))) {
+      score += 18;
+    }
+    if (ctrl.source === "uia" || ctrl.source === "dom") score += 10;
+    score += Math.round(ctrl.confidence * 10);
+    scored.push({ ctrl, score });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  if (scored.length === 0) {
+    const shortcutHit = layoutMap.suggestedShortcuts.find(
+      (s) => s.action.toLowerCase().includes(q)
+    );
+    return {
+      found: false,
+      control: null,
+      alternatives: layoutMap.groundedControls.slice(0, 5),
+      reason: `No grounded control matched "${query}" in ${layoutMap.windowTitle}. Refusing to invent a control or guess coordinates.`,
+      suggestedNextAction: shortcutHit ? "try_shortcut" : layoutMap.controlCount === 0 ? "refresh_ocr" : "scroll_and_reobserve"
+    };
+  }
+  return {
+    found: true,
+    control: scored[0].ctrl,
+    alternatives: scored.slice(1, 4).map((s) => s.ctrl),
+    reason: `Matched grounded ${scored[0].ctrl.source} control "${scored[0].ctrl.label}" (${scored[0].ctrl.type}).`,
+    suggestedNextAction: "interact"
+  };
+}
+
 // server/desktop/modularToolHub.ts
 var TOOL_SPECS = [
   {
@@ -9862,6 +11090,41 @@ var TOOL_SPECS = [
     id: "safety.screen_freeze",
     category: "safety",
     description: "Activate or release the reversible Electron screen-freeze overlay with safety timeout.",
+    riskLevel: "safe",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "files.dialog_and_upload",
+    category: "files",
+    description: "Validate multi-file uploads, drive Windows Open/Save/Browse dialogs, or run desktop drag-and-drop.",
+    riskLevel: "requires_approval",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "system.recovery_status",
+    category: "system",
+    description: "Inspect restart-recovery journal, interrupted tasks, uncertain steps, and health events.",
+    riskLevel: "safe",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "ui.analyze_unfamiliar",
+    category: "desktop",
+    description: "Analyze unfamiliar application UIs via UIA/DOM/OCR with layout fingerprinting and grounded control lookup.",
+    riskLevel: "safe",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "system.diagnose_responsiveness",
+    category: "system",
+    description: "Classify frozen app, overloaded host, unresponsive Electron renderer, or system-wide freeze safely.",
+    riskLevel: "safe",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "browser.advanced_action",
+    category: "browser",
+    description: "Operate hover menus, nested frames, multi-file uploads, auth detection, popups, lazy scroll, and verified downloads.",
     riskLevel: "safe",
     requiresWindowsElectron: false
   }
@@ -10006,6 +11269,175 @@ async function executeModularTool(toolId, args = {}, options) {
       });
       return { ok: res.ok, toolId, durationMs: Date.now() - t0, data: res };
     }
+    case "files.dialog_and_upload": {
+      const action = String(args.action || (args.mode ? "drive" : "validate"));
+      if (action === "validate") {
+        const files2 = Array.isArray(args.filePaths) ? args.filePaths.map((f) => String(f)) : [];
+        const data = validateUploadFiles(files2, {
+          accept: typeof args.accept === "string" ? args.accept : void 0
+        });
+        return { ok: data.ok, toolId, durationMs: Date.now() - t0, data, error: data.rejected[0]?.reason };
+      }
+      if (action === "drag_drop") {
+        if (!approved) {
+          return {
+            ok: false,
+            toolId,
+            durationMs: Date.now() - t0,
+            requiresApproval: true,
+            error: "Approval required before executing desktop drag-and-drop."
+          };
+        }
+        const from = args.from;
+        const to = args.to;
+        if (!from || !to) {
+          return { ok: false, toolId, durationMs: Date.now() - t0, error: "from and to coordinates are required." };
+        }
+        const res2 = await performDesktopDragAndDrop({ from, to });
+        return { ok: res2.ok, toolId, durationMs: Date.now() - t0, data: res2, error: res2.error };
+      }
+      const mode = args.mode === "save" ? "save" : args.mode === "browse_folder" ? "browse_folder" : "open";
+      if (mode === "save" && !approved) {
+        return {
+          ok: false,
+          toolId,
+          durationMs: Date.now() - t0,
+          requiresApproval: true,
+          error: "Approval required before saving/overwriting a file via Save dialog."
+        };
+      }
+      const files = Array.isArray(args.filePaths) ? args.filePaths.map((f) => String(f)) : [];
+      const res = await driveWindowsFileDialog({
+        mode,
+        filePaths: files,
+        targetDirectory: typeof args.targetDirectory === "string" ? args.targetDirectory : void 0,
+        accept: typeof args.accept === "string" ? args.accept : void 0
+      });
+      return { ok: res.ok, toolId, durationMs: Date.now() - t0, data: res, error: res.error };
+    }
+    case "system.recovery_status": {
+      const defaultDataDir = process.env.JARVIS_DATA_DIR ? path12.resolve(process.env.JARVIS_DATA_DIR) : process.cwd();
+      const dataDir = typeof args.dataDir === "string" ? args.dataDir : defaultDataDir;
+      const data = getRecoveryStatus(dataDir);
+      return { ok: true, toolId, durationMs: Date.now() - t0, data };
+    }
+    case "ui.analyze_unfamiliar": {
+      let windowInfo = args.windowInfo || null;
+      let elements = Array.isArray(args.elements) ? args.elements : [];
+      if (elements.length === 0 && isElectronBridgeConnected()) {
+        windowInfo = windowInfo || await electronBridgeClient.inspectForegroundWindow();
+        elements = await electronBridgeClient.queryUiaElements(80);
+      }
+      const layout = analyzeUnfamiliarUi({
+        windowInfo,
+        elements,
+        viewportWidth: typeof args.viewportWidth === "number" ? args.viewportWidth : void 0,
+        viewportHeight: typeof args.viewportHeight === "number" ? args.viewportHeight : void 0,
+        previousFingerprint: typeof args.previousFingerprint === "string" ? args.previousFingerprint : void 0
+      });
+      const resolution = typeof args.targetQuery === "string" ? resolveGroundedControl(layout, args.targetQuery) : void 0;
+      return { ok: true, toolId, durationMs: Date.now() - t0, data: { layout, resolution } };
+    }
+    case "system.diagnose_responsiveness": {
+      let windows = Array.isArray(args.windows) ? args.windows : [];
+      if (windows.length === 0 && isElectronBridgeConnected()) {
+        windows = await electronBridgeClient.listWindows();
+      }
+      const data = classifyResponsiveness({
+        windows,
+        targetWindowTitle: typeof args.targetWindowTitle === "string" ? args.targetWindowTitle : void 0,
+        cpuPercent: typeof args.cpuPercent === "number" ? args.cpuPercent : void 0,
+        ramUsedPercent: typeof args.ramUsedPercent === "number" ? args.ramUsedPercent : void 0,
+        ipcResponsive: typeof args.ipcResponsive === "boolean" ? args.ipcResponsive : true,
+        electronRendererUnresponsive: args.electronRendererUnresponsive === true
+      });
+      return { ok: true, toolId, durationMs: Date.now() - t0, data };
+    }
+    case "browser.advanced_action": {
+      const action = String(args.action || "status");
+      try {
+        switch (action) {
+          case "status":
+            return { ok: true, toolId, durationMs: Date.now() - t0, data: playwrightDriver.getStatus() };
+          case "frames":
+            return { ok: true, toolId, durationMs: Date.now() - t0, data: await playwrightDriver.inspectFrames() };
+          case "click_in_frame":
+            return {
+              ok: true,
+              toolId,
+              durationMs: Date.now() - t0,
+              data: await playwrightDriver.clickInFrame(String(args.frameMatch || ""), String(args.target || ""))
+            };
+          case "hover_select":
+            return {
+              ok: true,
+              toolId,
+              durationMs: Date.now() - t0,
+              data: await playwrightDriver.hoverAndSelectMenu(
+                String(args.hoverSelector || ""),
+                String(args.target || ""),
+                {
+                  frameMatch: typeof args.frameMatch === "string" ? args.frameMatch : void 0
+                }
+              )
+            };
+          case "upload": {
+            const files = Array.isArray(args.filePaths) ? args.filePaths.map((f) => String(f)) : [];
+            const data = await playwrightDriver.uploadFiles(String(args.selector || 'input[type="file"]'), files, {
+              expectedSuccessText: typeof args.expectedSuccessText === "string" ? args.expectedSuccessText : void 0,
+              frameMatch: typeof args.frameMatch === "string" ? args.frameMatch : void 0,
+              timeoutMs: typeof args.timeoutMs === "number" ? args.timeoutMs : void 0
+            });
+            return { ok: data.ok, toolId, durationMs: Date.now() - t0, data, error: data.error };
+          }
+          case "upload_progress":
+            return { ok: true, toolId, durationMs: Date.now() - t0, data: await playwrightDriver.inspectUploadProgress() };
+          case "detect_auth":
+            return { ok: true, toolId, durationMs: Date.now() - t0, data: await playwrightDriver.detectAuthOrPermissionPrompt() };
+          case "scroll_lazy":
+            return {
+              ok: true,
+              toolId,
+              durationMs: Date.now() - t0,
+              data: await playwrightDriver.scrollLazyLoad(
+                typeof args.maxSteps === "number" ? args.maxSteps : 4
+              )
+            };
+          case "tabs":
+            return { ok: true, toolId, durationMs: Date.now() - t0, data: await playwrightDriver.listTabs() };
+          case "switch_tab":
+            return {
+              ok: true,
+              toolId,
+              durationMs: Date.now() - t0,
+              data: await playwrightDriver.switchTab(Number(args.index || 0))
+            };
+          case "drag_drop":
+            return {
+              ok: true,
+              toolId,
+              durationMs: Date.now() - t0,
+              data: await playwrightDriver.dragAndDrop(String(args.sourceSelector || ""), String(args.targetSelector || ""))
+            };
+          case "download": {
+            const res = await playwrightDriver.downloadWithVerification(
+              String(args.triggerSelector || ""),
+              String(args.targetDir || process.cwd())
+            );
+            return { ok: res.ok, toolId, durationMs: Date.now() - t0, data: res, error: res.error };
+          }
+          default:
+            return { ok: false, toolId, durationMs: Date.now() - t0, error: `Unknown browser action: ${action}` };
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          toolId,
+          durationMs: Date.now() - t0,
+          error: err instanceof Error ? err.message : String(err)
+        };
+      }
+    }
     default:
       return {
         ok: false,
@@ -10065,6 +11497,47 @@ function buildAutonomousPlan(goal) {
       { phase: "CORRECT", action: "Propose minimal backup-protected edit (approval required).", toolId: "coding.edit_with_backup", requiresApproval: true },
       { phase: "VERIFY", action: "Run allowlisted test/lint/build check and confirm zero regressions.", toolId: "coding.check" }
     );
+  } else if (/\b(upload|file picker|save dialog|open dialog|browse folder|drag and drop|drag-and-drop|attach file)\b/.test(low)) {
+    intent = "file_picker_upload";
+    recommendedTools.push("files.dialog_and_upload", "browser.advanced_action");
+    steps.push(
+      { phase: "PLAN", action: "Validate target files (type, size, secret-file block) and detect active dialog or browser file input.", toolId: "files.dialog_and_upload" },
+      { phase: "EXECUTE", action: "Select/upload file(s) via native UIA dialog or browser automation.", toolId: "files.dialog_and_upload", requiresApproval: true },
+      { phase: "OBSERVE", action: "Inspect upload progress, error banners, or dialog closure." },
+      { phase: "VERIFY", action: "Verify saved file on disk or upload confirmation text in DOM.", toolId: "browser.advanced_action" }
+    );
+  } else if (/\b(restart|reboot|crash recovery|interrupted task|recovery status|startup with windows)\b/.test(low)) {
+    intent = "restart_recovery";
+    recommendedTools.push("system.recovery_status");
+    steps.push(
+      { phase: "PLAN", action: "Read atomic recovery journal and reconcile interrupted or uncertain steps." },
+      { phase: "EXECUTE", action: "Query recovery journal status without repeating completed steps.", toolId: "system.recovery_status" },
+      { phase: "VERIFY", action: "Report interrupted tasks needing review and safe resume eligibility." }
+    );
+  } else if (/\b(frozen|not responding|unresponsive|hung|stuck app|stalled)\b/.test(low)) {
+    intent = "freeze_recovery";
+    recommendedTools.push("system.diagnose_responsiveness");
+    steps.push(
+      { phase: "PLAN", action: "Classify frozen app, overloaded host, unresponsive renderer, or system-wide freeze." },
+      { phase: "EXECUTE", action: "Diagnose responsiveness while checking unsaved-work risk and protected processes.", toolId: "system.diagnose_responsiveness" },
+      { phase: "VERIFY", action: "Apply safe recovery (wait/Escape/backoff) and require approval before terminating any process." }
+    );
+  } else if (/\b(unfamiliar|new app|unknown interface|inspect ui|analyze ui|layout)\b/.test(low)) {
+    intent = "unfamiliar_ui";
+    recommendedTools.push("ui.analyze_unfamiliar");
+    steps.push(
+      { phase: "PLAN", action: "Capture grounded UIA/DOM/OCR controls and classify window archetype and regions." },
+      { phase: "EXECUTE", action: "Build grounded layout map and detect layout fingerprint changes.", toolId: "ui.analyze_unfamiliar" },
+      { phase: "VERIFY", action: "Resolve target control strictly from observed elements without guessing coordinates." }
+    );
+  } else if (/\b(iframe|nested frame|hover menu|dropdown|popup|lazy load|download|captcha|2fa)\b/.test(low)) {
+    intent = "advanced_browser";
+    recommendedTools.push("browser.advanced_action");
+    steps.push(
+      { phase: "PLAN", action: "Check auth/CAPTCHA prompts, frames, tabs, and dynamic controls before acting." },
+      { phase: "EXECUTE", action: "Perform hover/frame/scroll/popup/download action safely.", toolId: "browser.advanced_action" },
+      { phase: "VERIFY", action: "Verify DOM state or downloaded file integrity on disk." }
+    );
   } else if (/\b(spreadsheet|csv|tsv|excel|table|columns)\b/.test(low)) {
     intent = "spreadsheet_analysis";
     recommendedTools.push("documents.analyze_spreadsheet");
@@ -10083,10 +11556,10 @@ function buildAutonomousPlan(goal) {
     );
   } else if (/\b(research|search|chrome|browser|report)\b/.test(low)) {
     intent = "browser_research";
-    recommendedTools.push("files.manage");
+    recommendedTools.push("files.manage", "browser.advanced_action");
     steps.push(
       { phase: "PLAN", action: "Open browser search, collect verifiable sources, and synthesize findings." },
-      { phase: "EXECUTE", action: "Perform search and draft structured report." },
+      { phase: "EXECUTE", action: "Perform search and draft structured report.", toolId: "browser.advanced_action" },
       { phase: "OBSERVE", action: "Verify browser page content and saved report path." },
       { phase: "VERIFY", action: "Confirm report saved cleanly (with approval if writing to disk).", toolId: "files.manage", requiresApproval: true }
     );
@@ -10104,7 +11577,7 @@ function buildAutonomousPlan(goal) {
 
 // server/desktop/voiceControlExecutor.ts
 import os5 from "node:os";
-import path8 from "node:path";
+import path13 from "node:path";
 
 // shared/fastVoiceIntent.ts
 var KNOWN_USER_FOLDERS = {
@@ -10454,7 +11927,7 @@ async function executeFastVoiceCommand(utterance, options) {
             durationMs: Date.now() - t0
           };
         }
-        const fullPath = path8.join(os5.homedir(), folderName);
+        const fullPath = path13.join(os5.homedir(), folderName);
         if (!connected) {
           return {
             matched: true,
@@ -10805,9 +12278,9 @@ function describeApprovalForSpeech(summary) {
 
 // server.ts
 var __filename2 = fileURLToPath2(import.meta.url);
-var __dirname2 = path9.dirname(__filename2);
-var APP_ROOT_DIR = process.env.JARVIS_APP_ROOT ? path9.resolve(process.env.JARVIS_APP_ROOT) : path9.basename(__dirname2) === "dist-server" ? path9.resolve(__dirname2, "..") : __dirname2;
-var SKILLS_DATA_ROOT = process.env.JARVIS_DATA_DIR ? path9.resolve(process.env.JARVIS_DATA_DIR) : APP_ROOT_DIR;
+var __dirname2 = path14.dirname(__filename2);
+var APP_ROOT_DIR = process.env.JARVIS_APP_ROOT ? path14.resolve(process.env.JARVIS_APP_ROOT) : path14.basename(__dirname2) === "dist-server" ? path14.resolve(__dirname2, "..") : __dirname2;
+var SKILLS_DATA_ROOT = process.env.JARVIS_DATA_DIR ? path14.resolve(process.env.JARVIS_DATA_DIR) : APP_ROOT_DIR;
 process.on("unhandledRejection", (reason) => {
   console.error("Handled unhandledRejection in server:", reason);
 });
@@ -13570,6 +15043,86 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
       });
     }
   });
+  app.get("/api/desktop/recovery/status", (_req, res) => {
+    return res.json(getRecoveryStatus(SKILLS_DATA_ROOT));
+  });
+  app.post("/api/desktop/recovery/event", (req, res) => {
+    const body = req.body || {};
+    const msg = typeof body.message === "string" ? body.message.trim().slice(0, 320) : "";
+    if (!msg) return res.status(400).json({ ok: false, error: "message is required." });
+    const level = body.level === "warn" || body.level === "error" ? body.level : "info";
+    const allowedCats = /* @__PURE__ */ new Set(["boot", "crash", "freeze", "renderer", "task", "startup"]);
+    const category = body.category && allowedCats.has(body.category) ? body.category : "task";
+    const entry = appendRecoveryEvent(SKILLS_DATA_ROOT, { level, category, message: msg });
+    return res.json({ ok: true, entry });
+  });
+  app.post("/api/desktop/file-dialog", async (req, res) => {
+    const body = req.body || {};
+    const files = Array.isArray(body.filePaths) ? body.filePaths.map((p) => String(p)) : [];
+    if (body.action === "validate") {
+      const validation = validateUploadFiles(files, { accept: body.accept });
+      return res.status(validation.ok ? 200 : 400).json(validation);
+    }
+    const mode = body.mode === "save" ? "save" : body.mode === "browse_folder" ? "browse_folder" : "open";
+    if (mode === "save" && body.approved !== true) {
+      return res.status(403).json({
+        ok: false,
+        requiresApproval: true,
+        mode,
+        error: "Explicit user approval is required before saving or overwriting a file."
+      });
+    }
+    const result = await driveWindowsFileDialog({
+      mode,
+      filePaths: files,
+      targetDirectory: body.targetDirectory,
+      accept: body.accept
+    });
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+  app.post("/api/desktop/drag-drop", async (req, res) => {
+    const body = req.body || {};
+    if (!body.from || !body.to) {
+      return res.status(400).json({ ok: false, error: "from and to coordinates are required." });
+    }
+    if (isElectronBridgeConnected() && body.approved !== true) {
+      return res.status(403).json({
+        ok: false,
+        requiresApproval: true,
+        error: "Explicit user approval is required before executing desktop drag-and-drop."
+      });
+    }
+    const result = await performDesktopDragAndDrop({
+      from: body.from,
+      to: body.to,
+      label: body.label
+    });
+    return res.status(result.ok ? 200 : 503).json(result);
+  });
+  app.post("/api/desktop/ui-analyze", async (req, res) => {
+    const result = await executeModularTool("ui.analyze_unfamiliar", req.body || {});
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+  app.post("/api/desktop/responsiveness", async (req, res) => {
+    const body = req.body || {};
+    const windows = Array.isArray(body.windows) && body.windows.length > 0 ? body.windows : isElectronBridgeConnected() ? await electronBridgeClient.listWindows() : [];
+    const diagnosis = classifyResponsiveness({
+      windows,
+      targetWindowTitle: body.targetWindowTitle,
+      cpuPercent: body.cpuPercent,
+      ramUsedPercent: body.ramUsedPercent,
+      ipcResponsive: body.ipcResponsive,
+      electronRendererUnresponsive: body.electronRendererUnresponsive
+    });
+    return res.json({ ok: true, diagnosis });
+  });
+  app.post("/api/desktop/browser-advanced", async (req, res) => {
+    const result = await executeModularTool(
+      "browser.advanced_action",
+      req.body || {}
+    );
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
   app.post("/api/desktop/voice-command", async (req, res) => {
     const body = req.body || {};
     if (!body.command || !String(body.command).trim()) {
@@ -13902,11 +15455,11 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path9.resolve(APP_ROOT_DIR, "dist");
-    if (fs10.existsSync(distPath)) {
+    const distPath = path14.resolve(APP_ROOT_DIR, "dist");
+    if (fs12.existsSync(distPath)) {
       app.use(express.static(distPath));
       app.get("*", (_req, res) => {
-        res.sendFile(path9.join(distPath, "index.html"));
+        res.sendFile(path14.join(distPath, "index.html"));
       });
     }
   }
@@ -14920,6 +16473,7 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
     orbStateController.clearTransientOperationsOnShutdown();
     orbStateController.dispose();
     stopProactiveMonitor();
+    markCleanShutdown(SKILLS_DATA_ROOT);
     for (const client of wss.clients) {
       try {
         client.close(1001, "Server shutting down");
@@ -14945,6 +16499,7 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
     stopProactiveMonitor();
   });
   startProactiveMonitor(() => ai, 3e4);
+  reconcileInterruptedTasksOnBoot(SKILLS_DATA_ROOT);
   const BIND_HOST = process.env.HOST || (process.env.ELECTRON_RUN_AS_NODE === "1" ? "127.0.0.1" : "0.0.0.0");
   server.listen(PORT, BIND_HOST, () => {
     console.log(`Jarvis-Soul server running on http://${BIND_HOST}:${PORT}`);

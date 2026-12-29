@@ -20,6 +20,8 @@ contextBridge.exposeInMainWorld('jarvisDesktop', {
   readClipboard: () => ipcRenderer.invoke('jarvis:read-clipboard'),
   writeClipboard: (text) => ipcRenderer.invoke('jarvis:write-clipboard', text),
   getSystemStats: () => ipcRenderer.invoke('jarvis:get-system-stats'),
+  getStartupSetting: () => ipcRenderer.invoke('jarvis:get-startup-setting'),
+  setStartupSetting: (enabled) => ipcRenderer.invoke('jarvis:set-startup-setting', Boolean(enabled)),
   setScreenFreeze: (params) => ipcRenderer.invoke('jarvis:set-screen-freeze', params || {}),
   getScreenFreezeStatus: () => ipcRenderer.invoke('jarvis:get-screen-freeze-status'),
   onScreenFreeze: (callback) => {
