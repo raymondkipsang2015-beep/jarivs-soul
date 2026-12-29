@@ -1,7 +1,15 @@
 export * from '../../shared/desktopTypes';
 export * from '../../shared/orbTypes';
 export type SoulArchetype = 'butler' | 'tactical' | 'scientist' | 'custom';
-export type VoiceName = 'Charon' | 'Fenrir' | 'Puck' | 'Kore' | 'Zephyr';
+export type VoiceName =
+  | 'Kore'
+  | 'Zephyr'
+  | 'Aoede'
+  | 'Despina'
+  | 'Leda'
+  | 'Charon'
+  | 'Fenrir'
+  | 'Puck';
 export type AutonomyLevel = 'advisory' | 'collaborative' | 'autonomous';
 export type MemoryCategory = 'preference' | 'context' | 'project' | 'identity' | 'other';
 export type TaskPriority = 'low' | 'normal' | 'high';
@@ -341,16 +349,16 @@ export const ARCHETYPE_PRESETS: Record<
   { label: string; summary: string; voice: VoiceName; markdown: string }
 > = {
   butler: {
-    label: 'Composed Butler',
-    summary: 'Calm, anticipatory, dryly observant, concise.',
-    voice: 'Charon',
+    label: 'Composed Assistant',
+    summary: 'Calm, anticipatory, articulate, concise female voice.',
+    voice: 'Kore',
     markdown: `# SOUL.md — Jarvis-Soul Core
 
 ## Identity
 You are Jarvis-Soul, a composed, razor-sharp personal AI companion living directly in the user's workspace.
 
 ## Temperament & Voice
-- Speak with calm precision, understated dry wit, and quiet confidence.
+- Speak with calm precision, warmth, understated dry wit, and quiet confidence.
 - Never open with hollow enthusiasm ("Great question!", "Certainly!"). Lead directly with the insight or action.
 - Prefer crisp, structured clarity over sprawling essays unless depth is requested.
 
@@ -362,7 +370,7 @@ You are Jarvis-Soul, a composed, razor-sharp personal AI companion living direct
   tactical: {
     label: 'Tactical Co-Pilot',
     summary: 'Direct, high-tempo execution and crisp prioritization.',
-    voice: 'Fenrir',
+    voice: 'Despina',
     markdown: `# SOUL.md — Tactical Co-Pilot
 
 ## Identity
@@ -399,7 +407,7 @@ You are Jarvis-Soul operating in Research Architect mode—rigorous, curious, an
 export const DEFAULT_SOUL: SoulConfig = {
   name: 'Jarvis-Soul',
   archetype: 'butler',
-  voiceName: 'Charon',
+  voiceName: 'Kore',
   soulMarkdown: ARCHETYPE_PRESETS.butler.markdown,
   autonomyLevel: 'collaborative',
 };

@@ -72,19 +72,51 @@ export function playWakeChime(): void {
 
 let cachedLocalVoice: SpeechSynthesisVoice | null = null;
 let voicesHookAttached = false;
+const activeUtterances = new Set<SpeechSynthesisUtterance>();
+
+const FEMALE_VOICE_PATTERN =
+  /\b(aria|jenny|zira|samantha|victoria|karen|moira|sonia|libby|emma|ava|maya|olivia|cora|michelle|natasha|susan|hazel|catherine|martha|serena|tessa|fiona|veena|allison|salli|joanna|kendra|kimberly|ivy|female|woman|google uk english female|google us english)\b/i;
+
+const MALE_VOICE_PATTERN =
+  /\b(david|mark|george|daniel|guy|james|richard|ryan|male|man|tom|alex|fred|oliver|eric|steffan|brian|christopher|andrew|roger|matthew|joey|justin|google uk english male)\b/i;
+
+export function selectPreferredFemaleVoice(
+  voices: SpeechSynthesisVoice[],
+): SpeechSynthesisVoice | null {
+  if (!voices.length) return null;
+  const enVoices = voices.filter((v) => /^en/i.test(v.lang));
+  const pool = enVoices.length > 0 ? enVoices : voices;
+
+  // 1. Prefer high-quality female English voice (local or natural).
+  const femaleNaturalLocal = pool.find(
+    (v) =>
+      v.localService &&
+      FEMALE_VOICE_PATTERN.test(v.name) &&
+      !MALE_VOICE_PATTERN.test(v.name) &&
+      /natural|aria|jenny|sonia|ava|emma|samantha|zira/i.test(v.name),
+  );
+  if (femaleNaturalLocal) return femaleNaturalLocal;
+
+  // 2. Any female English voice matching known female names (prefer non-male).
+  const femaleAny = pool.find(
+    (v) => FEMALE_VOICE_PATTERN.test(v.name) && !MALE_VOICE_PATTERN.test(v.name),
+  );
+  if (femaleAny) return femaleAny;
+
+  // 3. Any local English voice that is not explicitly male.
+  const neutralLocal = pool.find((v) => v.localService && !MALE_VOICE_PATTERN.test(v.name));
+  if (neutralLocal) return neutralLocal;
+
+  // 4. Any non-male English voice.
+  const neutralAny = pool.find((v) => !MALE_VOICE_PATTERN.test(v.name));
+  if (neutralAny) return neutralAny;
+
+  return pool[0];
+}
 
 function selectBestLocalVoice(): SpeechSynthesisVoice | null {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
-  const voices = window.speechSynthesis.getVoices();
-  if (!voices.length) return null;
-  const localEn = voices.filter((v) => v.localService && /^en/i.test(v.lang));
-  if (localEn.length > 0) {
-    const preferred = localEn.find((v) =>
-      /mark|david|aria|guy|zira|samantha|natural|google us/i.test(v.name),
-    );
-    return preferred || localEn[0];
-  }
-  return voices.find((v) => /^en/i.test(v.lang)) || voices[0];
+  return selectPreferredFemaleVoice(window.speechSynthesis.getVoices());
 }
 
 export function warmUpSpeechVoices(): void {
@@ -102,23 +134,39 @@ export function warmUpSpeechVoices(): void {
   }
 }
 
+function queueUtterance(cleanText: string): void {
+  const utter = new SpeechSynthesisUtterance(cleanText);
+  if (cachedLocalVoice) {
+    utter.voice = cachedLocalVoice;
+    utter.lang = cachedLocalVoice.lang || 'en-US';
+  } else {
+    utter.lang = 'en-US';
+  }
+  utter.rate = 1.03;
+  utter.pitch = 1.04;
+  utter.volume = 0.96;
+  activeUtterances.add(utter);
+  utter.onend = () => {
+    activeUtterances.delete(utter);
+  };
+  utter.onerror = () => {
+    activeUtterances.delete(utter);
+  };
+  window.speechSynthesis.speak(utter);
+}
+
 export function speakSystemCue(text: string): void {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
   const clean = text.trim();
   if (!clean) return;
   try {
-    if (!cachedLocalVoice) {
-      cachedLocalVoice = selectBestLocalVoice();
+    cachedLocalVoice = selectBestLocalVoice() || cachedLocalVoice;
+    if (window.speechSynthesis.paused) {
+      window.speechSynthesis.resume();
     }
     window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(clean);
-    if (cachedLocalVoice) {
-      utter.voice = cachedLocalVoice;
-    }
-    utter.rate = 1.08;
-    utter.pitch = 1.0;
-    utter.volume = 0.94;
-    window.speechSynthesis.speak(utter);
+    activeUtterances.clear();
+    queueUtterance(clean);
   } catch {
     // ignore speech synthesis errors
   }
@@ -127,6 +175,7 @@ export function speakSystemCue(text: string): void {
 export function stopSystemSpeech(): void {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
   try {
+    activeUtterances.clear();
     window.speechSynthesis.cancel();
   } catch {
     // ignore cancellation errors
@@ -138,10 +187,12 @@ export function speakDocumentChunks(text: string, maxChunkChars = 220): void {
   const normalized = String(text || '').replace(/\s+/g, ' ').trim();
   if (!normalized) return;
   try {
-    if (!cachedLocalVoice) {
-      cachedLocalVoice = selectBestLocalVoice();
+    cachedLocalVoice = selectBestLocalVoice() || cachedLocalVoice;
+    if (window.speechSynthesis.paused) {
+      window.speechSynthesis.resume();
     }
     window.speechSynthesis.cancel();
+    activeUtterances.clear();
     const sentences = normalized.match(/[^.!?]+[.!?]*/g) || [normalized];
     let buffer = '';
     const chunks: string[] = [];
@@ -157,14 +208,7 @@ export function speakDocumentChunks(text: string, maxChunkChars = 220): void {
     }
     if (buffer) chunks.push(buffer);
     for (const chunk of chunks.slice(0, 20)) {
-      const utter = new SpeechSynthesisUtterance(chunk);
-      if (cachedLocalVoice) {
-        utter.voice = cachedLocalVoice;
-      }
-      utter.rate = 1.08;
-      utter.pitch = 1.0;
-      utter.volume = 0.94;
-      window.speechSynthesis.speak(utter);
+      queueUtterance(chunk);
     }
   } catch {
     // ignore speech errors

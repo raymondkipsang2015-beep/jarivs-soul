@@ -27,7 +27,7 @@ import {
   testFirestoreConnection,
   toggleSkillDoc,
 } from './lib/firebase';
-import { float32ToPcm16Base64, PcmAudioPlayer } from './lib/liveAudio';
+import { float32ToPcm16Base64, PcmAudioPlayer, resampleFloat32 } from './lib/liveAudio';
 import { playErrorWarningBeep } from './lib/orbAudio';
 import {
   isWakeWordSupported,
@@ -186,7 +186,23 @@ export default function App() {
   const [firestoreConnected, setFirestoreConnected] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
-  const [soul, setSoul] = useState<SoulConfig>(() => readLocal(LS_KEYS.soul, DEFAULT_SOUL));
+  const [soul, setSoul] = useState<SoulConfig>(() => {
+    const saved = readLocal(LS_KEYS.soul, DEFAULT_SOUL);
+    try {
+      const migrated = localStorage.getItem('jarvis_voice_female_default_v1');
+      if (!migrated) {
+        localStorage.setItem('jarvis_voice_female_default_v1', '1');
+        if (!saved.voiceName || saved.voiceName === 'Charon' || saved.voiceName === 'Fenrir' || saved.voiceName === 'Puck') {
+          const next = { ...saved, voiceName: 'Kore' as VoiceName };
+          localStorage.setItem(LS_KEYS.soul, JSON.stringify(next));
+          return next;
+        }
+      }
+    } catch {
+      // ignore storage migration errors
+    }
+    return saved;
+  });
   const [memories, setMemories] = useState<MemoryEntry[]>(() => readLocal(LS_KEYS.memories, []));
   const [skills, setSkills] = useState<ForgedSkill[]>(() => readLocal(LS_KEYS.skills, DEFAULT_SKILLS));
   const [tasks, setTasks] = useState<TaskItem[]>(() => readLocal(LS_KEYS.tasks, []));
@@ -729,8 +745,41 @@ export default function App() {
         ]);
 
         if (remoteSoul) {
-          setSoul(remoteSoul);
+          const alreadyMigrated = (() => {
+            try {
+              return localStorage.getItem('jarvis_voice_female_default_v2') === '1';
+            } catch {
+              return true;
+            }
+          })();
+          if (
+            !alreadyMigrated &&
+            (remoteSoul.voiceName === 'Charon' ||
+              remoteSoul.voiceName === 'Fenrir' ||
+              remoteSoul.voiceName === 'Puck')
+          ) {
+            try {
+              localStorage.setItem('jarvis_voice_female_default_v2', '1');
+            } catch {
+              // ignore
+            }
+            const migratedSoul: SoulConfig = { ...remoteSoul, voiceName: 'Kore' };
+            setSoul(migratedSoul);
+            void saveSoulConfig(nextUser.uid, migratedSoul).catch(() => undefined);
+          } else {
+            try {
+              localStorage.setItem('jarvis_voice_female_default_v2', '1');
+            } catch {
+              // ignore
+            }
+            setSoul(remoteSoul);
+          }
         } else {
+          try {
+            localStorage.setItem('jarvis_voice_female_default_v2', '1');
+          } catch {
+            // ignore
+          }
           await saveSoulConfig(nextUser.uid, DEFAULT_SOUL);
           setSoul(DEFAULT_SOUL);
         }
@@ -1064,18 +1113,25 @@ export default function App() {
       const ttsOpId = makeId('tts');
       ttsSpeechOpIdRef.current = ttsOpId;
       try {
+        playerRef.current?.prewarm();
         setPresenceState('speaking');
         const res = await fetch('/api/tts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             text: clean,
-            voiceName: voiceOverride || soulRef.current.voiceName,
+            voiceName: voiceOverride || soulRef.current.voiceName || 'Kore',
           }),
         });
+        if (ttsSpeechOpIdRef.current !== ttsOpId) {
+          return;
+        }
         const data = await safeReadJson<{ audioBase64?: string }>(res);
         if (!res.ok || !data.audioBase64) {
           throw new Error(data.error || `Speech generation failed (HTTP ${res.status}).`);
+        }
+        if (ttsSpeechOpIdRef.current !== ttsOpId) {
+          return;
         }
         emitOrbEvent({
           type: 'voice:speech-started',
@@ -1090,9 +1146,10 @@ export default function App() {
           setPresenceState((curr) => (curr === 'speaking' ? 'idle' : curr));
         });
       } catch (err) {
-        if (ttsSpeechOpIdRef.current === ttsOpId) {
-          ttsSpeechOpIdRef.current = null;
+        if (ttsSpeechOpIdRef.current !== ttsOpId) {
+          return;
         }
+        ttsSpeechOpIdRef.current = null;
         emitOrbEvent({ type: 'voice:speech-finished', operationId: ttsOpId });
         const errMsg = formatUiError(err, 'Unable to play speech.');
         emitOrbEvent({
@@ -1648,27 +1705,42 @@ export default function App() {
           }
 
           const inputCtx = new AudioContext({ sampleRate: 16000, latencyHint: 'interactive' });
+          if (inputCtx.state === 'suspended') {
+            await inputCtx.resume().catch(() => undefined);
+          }
+          if (liveSessionTokenRef.current !== sessionToken) {
+            void inputCtx.close();
+            return;
+          }
           inputAudioCtxRef.current = inputCtx;
           const source = inputCtx.createMediaStreamSource(stream);
           // 1024 samples @ 16kHz = 64ms packets (4x lower capture latency than 4096 / 256ms).
           const processor = inputCtx.createScriptProcessor(1024, 1, 1);
+          const silentSink = inputCtx.createGain();
+          silentSink.gain.value = 0;
           processorRef.current = processor;
 
           source.connect(processor);
-          processor.connect(inputCtx.destination);
+          // Route through a zero-gain sink so onaudioprocess fires without blasting mic feedback to speakers.
+          processor.connect(silentSink);
+          silentSink.connect(inputCtx.destination);
 
           processor.onaudioprocess = (e) => {
             if (ws.readyState !== WebSocket.OPEN) return;
-            const channel = e.inputBuffer.getChannelData(0);
+            const rawChannel = e.inputBuffer.getChannelData(0);
+            const pcm16k =
+              inputCtx.sampleRate === 16000
+                ? rawChannel
+                : resampleFloat32(rawChannel, inputCtx.sampleRate, 16000);
             let sumSq = 0;
-            for (let i = 0; i < channel.length; i++) {
-              sumSq += channel[i] * channel[i];
+            for (let i = 0; i < pcm16k.length; i++) {
+              sumSq += pcm16k[i] * pcm16k[i];
             }
-            const rms = Math.sqrt(sumSq / channel.length);
+            const rms = Math.sqrt(sumSq / pcm16k.length);
             if (rms > audioLevelRef.current) {
               audioLevelRef.current = Math.min(1, rms * 4.5);
             }
-            const b64 = float32ToPcm16Base64(channel);
+            const b64 = float32ToPcm16Base64(pcm16k);
             ws.send(JSON.stringify({ type: 'audio', audio: b64 }));
           };
         } else if (msg.type === 'audio' && msg.data) {
@@ -1777,6 +1849,12 @@ export default function App() {
           source: 'live_voice',
         });
         stopLiveSession();
+      };
+
+      ws.onclose = () => {
+        if (wsRef.current === ws) {
+          stopLiveSession();
+        }
       };
     } catch (err) {
       const errMsg = formatUiError(err, 'Unable to start Live Voice.');

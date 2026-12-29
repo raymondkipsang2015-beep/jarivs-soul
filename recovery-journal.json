@@ -1,9 +1,100 @@
 {
   "version": 1,
-  "lastBootAt": "2026-12-29T09:41:54.115Z",
+  "lastBootAt": "2026-12-29T09:48:02.020Z",
   "lastShutdownClean": false,
-  "startupCount": 4,
+  "startupCount": 5,
   "tasks": [
+    {
+      "taskId": "dtask_1798537893116_el7tu",
+      "goal": "Open Edge, search Bing, open Chrome, read 3 sources, and compare results",
+      "status": "completed",
+      "startedAt": "2026-12-29T09:51:33.117Z",
+      "updatedAt": "2026-12-29T09:51:35.151Z",
+      "steps": [
+        {
+          "stepId": "dstep_1798537893132_laono",
+          "idempotencyKey": "launch_app:Microsoft Edge",
+          "description": "Open Microsoft Edge via Start Search",
+          "status": "completed",
+          "startedAt": "2026-12-29T09:51:33.133Z",
+          "completedAt": "2026-12-29T09:51:33.247Z",
+          "detail": "GUI launched \"Microsoft Edge\" (Benchmark Study - Google Chrome) in 108ms · Vision=opened"
+        },
+        {
+          "stepId": "dstep_1798537893255_trbcq",
+          "idempotencyKey": "browser_new_tab:2",
+          "description": "Open first result in new Edge tab",
+          "status": "completed",
+          "startedAt": "2026-12-29T09:51:33.255Z",
+          "completedAt": "2026-12-29T09:51:33.359Z",
+          "detail": "Opened new tab in edge"
+        },
+        {
+          "stepId": "dstep_1798537893372_4k5lc",
+          "idempotencyKey": "browser_navigate:https://source-a.example.org/review",
+          "description": "Navigate second Edge tab to Source A",
+          "status": "completed",
+          "startedAt": "2026-12-29T09:51:33.373Z",
+          "completedAt": "2026-12-29T09:51:34.519Z",
+          "detail": "Navigated edge (\"Bing - Microsoft Edge\") visibly via Ctrl+L to https://source-a.example.org/review"
+        },
+        {
+          "stepId": "dstep_1798537894527_zoraf",
+          "idempotencyKey": "scroll_page:4",
+          "description": "Scroll down Source A",
+          "status": "completed",
+          "startedAt": "2026-12-29T09:51:34.527Z",
+          "completedAt": "2026-12-29T09:51:34.701Z",
+          "detail": "Executed scroll [large_down] (screen updated)"
+        },
+        {
+          "stepId": "dstep_1798537894708_6oau5",
+          "idempotencyKey": "record_research_note:5",
+          "description": "Record Edge Source A evidence",
+          "status": "completed",
+          "startedAt": "2026-12-29T09:51:34.708Z",
+          "completedAt": "2026-12-29T09:51:34.716Z",
+          "detail": "Recorded source-tagged note [EDGE · Source A Review]: Edge Source A: 18h battery life; 42W sustained thermal envelope"
+        },
+        {
+          "stepId": "dstep_1798537894724_inssa",
+          "idempotencyKey": "launch_app:Google Chrome",
+          "description": "Open Google Chrome via Start Search",
+          "status": "completed",
+          "startedAt": "2026-12-29T09:51:34.725Z",
+          "completedAt": "2026-12-29T09:51:34.840Z",
+          "detail": "GUI launched \"Google Chrome\" (Benchmark Study - Google Chrome) in 109ms · Vision=opened"
+        },
+        {
+          "stepId": "dstep_1798537894847_l39tf",
+          "idempotencyKey": "record_research_note:7",
+          "description": "Record Chrome Source B evidence",
+          "status": "completed",
+          "startedAt": "2026-12-29T09:51:34.848Z",
+          "completedAt": "2026-12-29T09:51:34.855Z",
+          "detail": "Recorded source-tagged note [CHROME · Source B Benchmarks]: Chrome Source B: 16.5h mixed load; Peak score 2850"
+        },
+        {
+          "stepId": "dstep_1798537894861_429nk",
+          "idempotencyKey": "browser_switch_tab:8",
+          "description": "Switch back to Microsoft Edge Bing tab",
+          "status": "completed",
+          "startedAt": "2026-12-29T09:51:34.861Z",
+          "completedAt": "2026-12-29T09:51:35.126Z",
+          "detail": "Clicked tab \"Bing Search\" in edge"
+        },
+        {
+          "stepId": "dstep_1798537895138_w3k1d",
+          "idempotencyKey": "record_research_note:9",
+          "description": "Record third comparative source in Edge",
+          "status": "completed",
+          "startedAt": "2026-12-29T09:51:35.139Z",
+          "completedAt": "2026-12-29T09:51:35.145Z",
+          "detail": "Recorded source-tagged note [EDGE · Bing Search]: Cross-source variance ~8%; Both recommend firmware v2.1"
+        }
+      ],
+      "safeToResume": true
+    },
     {
       "taskId": "dtask_1798537285795_yg5b8",
       "goal": "Open Edge, search Bing, open Chrome, read 3 sources, and compare results",
@@ -370,6 +461,13 @@
     }
   ],
   "events": [
+    {
+      "id": "rcv_boot_1798537682020",
+      "level": "warn",
+      "category": "boot",
+      "message": "Clean startup reconciled — no interrupted tasks found.",
+      "timestamp": "2026-12-29T09:48:02.020Z"
+    },
     {
       "id": "rcv_boot_1798537314115",
       "level": "warn",

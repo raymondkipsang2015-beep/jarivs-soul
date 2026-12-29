@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Plus, Search, Trash2, Volume2, Check } from 'lucide-react';
 import { OrbSettingsSection } from './OrbSettingsSection';
 import {
@@ -28,12 +28,15 @@ interface SoulMemoryPanelProps {
   onAckOrbError: () => Promise<void>;
 }
 
-const VOICES: Array<{ id: VoiceName; desc: string }> = [
-  { id: 'Charon', desc: 'Deep, composed British-inspired cadence' },
-  { id: 'Fenrir', desc: 'Direct, crisp, analytical register' },
-  { id: 'Zephyr', desc: 'Calm, balanced conversational tone' },
-  { id: 'Puck', desc: 'Energetic, agile delivery' },
-  { id: 'Kore', desc: 'Clear, articulate studio tone' },
+const VOICES: Array<{ id: VoiceName; gender: 'Female' | 'Male'; desc: string; isDefault?: boolean }> = [
+  { id: 'Kore', gender: 'Female', desc: 'Clear, poised, articulate studio tone (Default)', isDefault: true },
+  { id: 'Zephyr', gender: 'Female', desc: 'Bright, calm, balanced conversational tone' },
+  { id: 'Aoede', gender: 'Female', desc: 'Warm, breezy, relaxed natural delivery' },
+  { id: 'Despina', gender: 'Female', desc: 'Smooth, polished, executive register' },
+  { id: 'Leda', gender: 'Female', desc: 'Vibrant, youthful, expressive tone' },
+  { id: 'Charon', gender: 'Male', desc: 'Deep, steady informative tone (Optional)' },
+  { id: 'Fenrir', gender: 'Male', desc: 'Direct, energetic analytical register (Optional)' },
+  { id: 'Puck', gender: 'Male', desc: 'Upbeat, agile delivery (Optional)' },
 ];
 
 const CATEGORIES: Array<{ id: 'all' | MemoryCategory; label: string }> = [
@@ -62,6 +65,10 @@ export const SoulMemoryPanel: React.FC<SoulMemoryPanelProps> = ({
   const [draft, setDraft] = useState<SoulConfig>(soul);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+
+  useEffect(() => {
+    setDraft(soul);
+  }, [soul]);
 
   const [memSearch, setMemSearch] = useState('');
   const [memFilter, setMemFilter] = useState<'all' | MemoryCategory>('all');
@@ -190,9 +197,11 @@ export const SoulMemoryPanel: React.FC<SoulMemoryPanelProps> = ({
         </div>
 
         {/* Voice Synthesis Profile */}
-        <div className="space-y-2">
+        <div className="space-y-3">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-300">Neural Voice Profile</span>
+            <span className="text-xs font-medium text-slate-300">
+              Neural Voice Profile <span className="text-slate-500 font-normal">(Female Default)</span>
+            </span>
             <button
               type="button"
               onClick={() => void onPreviewVoice(draft.voiceName)}
@@ -202,22 +211,46 @@ export const SoulMemoryPanel: React.FC<SoulMemoryPanelProps> = ({
               <span>Preview {draft.voiceName}</span>
             </button>
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-            {VOICES.map((v) => (
-              <button
-                key={v.id}
-                type="button"
-                onClick={() => setDraft({ ...draft, voiceName: v.id })}
-                title={v.desc}
-                className={`px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  draft.voiceName === v.id
-                    ? 'bg-amber-500 text-slate-950 border-amber-500'
-                    : 'bg-[#141B28] text-slate-300 border-white/10 hover:border-white/25'
-                }`}
-              >
-                {v.id}
-              </button>
-            ))}
+          <div className="space-y-2">
+            <div className="text-[11px] font-medium text-slate-400">Female Voices</div>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              {VOICES.filter((v) => v.gender === 'Female').map((v) => (
+                <button
+                  key={v.id}
+                  type="button"
+                  onClick={() => setDraft({ ...draft, voiceName: v.id })}
+                  title={v.desc}
+                  className={`px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    draft.voiceName === v.id
+                      ? 'bg-amber-500 text-slate-950 border-amber-500'
+                      : 'bg-[#141B28] text-slate-300 border-white/10 hover:border-white/25'
+                  }`}
+                >
+                  {v.id}
+                  {v.isDefault ? ' *' : ''}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="space-y-2">
+            <div className="text-[11px] font-medium text-slate-500">Optional Male Voices</div>
+            <div className="grid grid-cols-3 gap-2">
+              {VOICES.filter((v) => v.gender === 'Male').map((v) => (
+                <button
+                  key={v.id}
+                  type="button"
+                  onClick={() => setDraft({ ...draft, voiceName: v.id })}
+                  title={v.desc}
+                  className={`px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    draft.voiceName === v.id
+                      ? 'bg-amber-500 text-slate-950 border-amber-500'
+                      : 'bg-[#141B28] text-slate-400 border-white/10 hover:border-white/25'
+                  }`}
+                >
+                  {v.id}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 

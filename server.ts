@@ -2444,13 +2444,25 @@ async function startServer() {
   const MAX_TTS_CACHE = 48;
   const MAX_TTS_CACHE_CHARS = 140;
 
+  const ALLOWED_VOICES = new Set([
+    'Kore',
+    'Zephyr',
+    'Aoede',
+    'Despina',
+    'Leda',
+    'Charon',
+    'Fenrir',
+    'Puck',
+  ]);
+  const DEFAULT_FEMALE_VOICE = 'Kore';
+
   app.post('/api/tts', async (req, res) => {
     try {
       if (!process.env.GEMINI_API_KEY || !ttsAi) {
         return res.status(503).json({ error: 'Gemini API key is not configured.' });
       }
 
-      const { text, voiceName = 'Charon', style } = (req.body || {}) as {
+      const { text, voiceName = DEFAULT_FEMALE_VOICE, style } = (req.body || {}) as {
         text?: string;
         voiceName?: string;
         style?: string;
@@ -2460,8 +2472,10 @@ async function startServer() {
         return res.status(400).json({ error: 'Text is required for speech synthesis.' });
       }
 
-      const allowedVoices = new Set(['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr']);
-      const selectedVoice = typeof voiceName === 'string' && allowedVoices.has(voiceName) ? voiceName : 'Charon';
+      const selectedVoice =
+        typeof voiceName === 'string' && ALLOWED_VOICES.has(voiceName)
+          ? voiceName
+          : DEFAULT_FEMALE_VOICE;
       const trimmed = text.trim();
       const cacheEligible = trimmed.length <= MAX_TTS_CACHE_CHARS;
       const cacheKey = cacheEligible ? `${selectedVoice}::${style || ''}::${trimmed}` : '';
@@ -2470,37 +2484,44 @@ async function startServer() {
         if (hit) {
           ttsShortCache.delete(cacheKey);
           ttsShortCache.set(cacheKey, hit);
-          return res.json({ audioBase64: hit, mimeType: 'audio/wav', cached: true });
+          return res.json({
+            audioBase64: hit,
+            mimeType: 'audio/wav',
+            voiceName: selectedVoice,
+            cached: true,
+          });
         }
       }
 
-      const response = await ttsAi.models.generateContent({
+      const interaction = await ttsAi.interactions.create({
         model: 'gemini-3.8-flash-lite-tts',
-        contents: [
+        input: [
           {
-            role: 'user',
-            parts: [
+            type: 'text',
+            text: trimmed.slice(0, 2400),
+            annotations: [
               {
-                text: trimmed.slice(0, 2400),
-                speechMetadata: {
-                  style: style || 'Calm, articulate, composed personal AI butler',
-                },
+                type: 'speech_metadata',
+                style:
+                  style ||
+                  'Calm, articulate, warm, composed female personal AI assistant',
               },
             ],
           },
         ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: selectedVoice },
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              language: 'en-US',
+              voice: selectedVoice,
             },
-          },
+          ],
         },
+        store: false,
       });
 
-      const base64Audio =
-        response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      const base64Audio = interaction.output_audio?.data;
       if (!base64Audio) {
         return res.status(502).json({ error: 'No audio returned from speech model.' });
       }
@@ -2515,7 +2536,8 @@ async function startServer() {
 
       return res.json({
         audioBase64: base64Audio,
-        mimeType: 'audio/wav',
+        mimeType: interaction.output_audio?.mime_type || 'audio/wav',
+        voiceName: selectedVoice,
         cached: false,
       });
     } catch (err) {
@@ -2527,7 +2549,7 @@ async function startServer() {
 
   app.post('/api/transcribe', async (req, res) => {
     try {
-      if (!process.env.GEMINI_API_KEY || !ai) {
+      if (!process.env.GEMINI_API_KEY || !ttsAi) {
         return res.status(503).json({ error: 'Gemini API key is not configured.' });
       }
       const { audioBase64, mimeType = 'audio/webm' } = (req.body || {}) as {
@@ -2537,22 +2559,26 @@ async function startServer() {
       if (typeof audioBase64 !== 'string' || !audioBase64.trim()) {
         return res.status(400).json({ error: 'Audio data is required.' });
       }
-      const safeMime = typeof mimeType === 'string' && mimeType.startsWith('audio/') ? mimeType : 'audio/webm';
-      const response = await ai.models.generateContent({
+      const safeMime =
+        typeof mimeType === 'string' && mimeType.startsWith('audio/')
+          ? mimeType
+          : 'audio/webm';
+      const interaction = await ttsAi.interactions.create({
         model: 'gemini-3.5-transcribe',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: safeMime,
-                data: audioBase64,
-              },
-            },
-            { text: 'Transcribe this audio accurately.' },
-          ],
-        },
+        input: [
+          {
+            type: 'audio',
+            data: audioBase64,
+            mime_type: safeMime,
+          },
+          {
+            type: 'text',
+            text: 'Transcribe this audio accurately.',
+          },
+        ],
+        store: false,
       });
-      return res.json({ text: response.text || '' });
+      return res.json({ text: interaction.output_text || '' });
     } catch (err) {
       const msg = sanitizeErrorMessage(err instanceof Error ? err.message : 'Audio transcription failed.');
       console.error('Transcribe API error:', err);
@@ -4268,9 +4294,10 @@ async function startServer() {
             return;
           }
 
-          const allowedVoices = new Set(['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr']);
           const voiceName =
-            msg.voiceName && allowedVoices.has(msg.voiceName) ? msg.voiceName : 'Charon';
+            msg.voiceName && ALLOWED_VOICES.has(msg.voiceName)
+              ? msg.voiceName
+              : DEFAULT_FEMALE_VOICE;
 
           const liveSkillMap = new Map<string, SkillPayloadItem>();
           const liveDynamicDecls: FunctionDeclaration[] = [];

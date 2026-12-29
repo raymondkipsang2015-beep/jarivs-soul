@@ -59,7 +59,7 @@ service cloud.firestore {
         && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 64
         && data.archetype in ['butler', 'tactical', 'scientist', 'custom']
-        && data.voiceName in ['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr']
+        && data.voiceName in ['Kore', 'Zephyr', 'Aoede', 'Despina', 'Leda', 'Charon', 'Fenrir', 'Puck']
         && data.soulMarkdown is string && data.soulMarkdown.size() >= 1 && data.soulMarkdown.size() <= 8000
         && data.autonomyLevel in ['advisory', 'collaborative', 'autonomous']
         && data.createdAt is timestamp

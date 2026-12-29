@@ -53,7 +53,7 @@
         },
         "voiceName": {
           "type": "string",
-          "enum": ["Charon", "Fenrir", "Puck", "Kore", "Zephyr"]
+          "enum": ["Kore", "Zephyr", "Aoede", "Despina", "Leda", "Charon", "Fenrir", "Puck"]
         },
         "soulMarkdown": {
           "type": "string",

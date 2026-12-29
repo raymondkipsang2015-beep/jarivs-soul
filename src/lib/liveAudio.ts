@@ -1,3 +1,24 @@
+export function resampleFloat32(
+  input: Float32Array,
+  fromSampleRate: number,
+  toSampleRate: number,
+): Float32Array {
+  if (!input.length || !fromSampleRate || !toSampleRate || fromSampleRate === toSampleRate) {
+    return input;
+  }
+  const ratio = fromSampleRate / toSampleRate;
+  const outLength = Math.max(1, Math.round(input.length / ratio));
+  const out = new Float32Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    const srcIdx = i * ratio;
+    const idx0 = Math.floor(srcIdx);
+    const idx1 = Math.min(input.length - 1, idx0 + 1);
+    const frac = srcIdx - idx0;
+    out[i] = input[idx0] * (1 - frac) + input[idx1] * frac;
+  }
+  return out;
+}
+
 export function float32ToPcm16Base64(float32: Float32Array): string {
   const buffer = new ArrayBuffer(float32.length * 2);
   const view = new DataView(buffer);
@@ -74,6 +95,18 @@ export class PcmAudioPlayer {
     return this.ctx;
   }
 
+  public async ensureContextReady(): Promise<AudioContext> {
+    const ctx = this.ensureContext();
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume();
+      } catch {
+        // caller handles autoplay fallback
+      }
+    }
+    return ctx;
+  }
+
   public prewarm(): void {
     try {
       this.ensureContext();
@@ -99,9 +132,9 @@ export class PcmAudioPlayer {
     }
 
     const now = ctx.currentTime;
-    // Tight 8ms lead-time eliminates cold-buffer delay; drift clamp prevents runaway lag.
-    if (this.nextStartTime < now || this.nextStartTime - now > 0.35) {
-      this.nextStartTime = now + 0.008;
+    // Schedule chunks strictly back-to-back; only reset on underrun or extreme (>20s) clock drift.
+    if (this.nextStartTime < now || this.nextStartTime - now > 20) {
+      this.nextStartTime = now + 0.015;
     }
     source.start(this.nextStartTime);
     this.nextStartTime += audioBuffer.duration;
@@ -137,7 +170,7 @@ export class PcmAudioPlayer {
       return;
     }
     try {
-      const ctx = this.ensureContext();
+      const ctx = await this.ensureContextReady();
       const bytes = base64ToUint8Array(base64);
       if (bytes.length === 0) {
         onEnd?.();
