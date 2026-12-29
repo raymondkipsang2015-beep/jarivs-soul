@@ -73,6 +73,7 @@ public static class JarvisWin32 {
   public delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
 
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
   [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
   [DllImport("user32.dll")] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
@@ -86,8 +87,22 @@ public static class JarvisWin32 {
   [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
   [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  private static bool _dpiInitialized = false;
+  public static void EnsurePerMonitorDpiAware() {
+    if (_dpiInitialized) return;
+    _dpiInitialized = true;
+    try {
+      // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4 (Windows 10 1703+ / Windows 11)
+      if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) {
+        SetProcessDPIAware();
+      }
+    } catch {
+      try { SetProcessDPIAware(); } catch {}
+    }
+  }
   [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
   [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
   [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
@@ -136,7 +151,7 @@ public static class JarvisWin32 {
   public const uint WM_CLOSE = 0x0010;
 
   public static void MoveAbs(int x, int y) {
-    SetProcessDPIAware();
+    EnsurePerMonitorDpiAware();
     int vx = GetSystemMetrics(76);
     int vy = GetSystemMetrics(77);
     int vw = Math.Max(1, GetSystemMetrics(78));
@@ -153,7 +168,7 @@ public static class JarvisWin32 {
   }
 
   public static void MoveSmooth(int x, int y, int steps, int stepDelayMs) {
-    SetProcessDPIAware();
+    EnsurePerMonitorDpiAware();
     POINT cur;
     GetCursorPos(out cur);
     int dx = x - cur.X;
@@ -184,28 +199,37 @@ public static class JarvisWin32 {
 
   public static void SendUnicodeText(string text) {
     if (string.IsNullOrEmpty(text)) return;
-    var list = new List<INPUT>();
-    foreach (char c in text) {
-      if (c == '\\r') continue;
-      if (c == '\\n') {
-        INPUT kd = new INPUT(); kd.type = INPUT_KEYBOARD; kd.u.ki.wVk = 0x0D;
-        INPUT ku = new INPUT(); ku.type = INPUT_KEYBOARD; ku.u.ki.wVk = 0x0D; ku.u.ki.dwFlags = KEYEVENTF_KEYUP;
-        list.Add(kd); list.Add(ku);
-        continue;
+    // Chunk SendInput calls to avoid dropped characters on long Windows paths/dialogs
+    const int chunkChars = 16;
+    for (int offset = 0; offset < text.Length; offset += chunkChars) {
+      int end = Math.Min(text.Length, offset + chunkChars);
+      var list = new List<INPUT>();
+      for (int idx = offset; idx < end; idx++) {
+        char c = text[idx];
+        if (c == '\\r') continue;
+        if (c == '\\n') {
+          INPUT kd = new INPUT(); kd.type = INPUT_KEYBOARD; kd.u.ki.wVk = 0x0D;
+          INPUT ku = new INPUT(); ku.type = INPUT_KEYBOARD; ku.u.ki.wVk = 0x0D; ku.u.ki.dwFlags = KEYEVENTF_KEYUP;
+          list.Add(kd); list.Add(ku);
+          continue;
+        }
+        INPUT down = new INPUT();
+        down.type = INPUT_KEYBOARD;
+        down.u.ki.wScan = (ushort)c;
+        down.u.ki.dwFlags = KEYEVENTF_UNICODE;
+        INPUT up = new INPUT();
+        up.type = INPUT_KEYBOARD;
+        up.u.ki.wScan = (ushort)c;
+        up.u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        list.Add(down);
+        list.Add(up);
       }
-      INPUT down = new INPUT();
-      down.type = INPUT_KEYBOARD;
-      down.u.ki.wScan = (ushort)c;
-      down.u.ki.dwFlags = KEYEVENTF_UNICODE;
-      INPUT up = new INPUT();
-      up.type = INPUT_KEYBOARD;
-      up.u.ki.wScan = (ushort)c;
-      up.u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-      list.Add(down);
-      list.Add(up);
-    }
-    if (list.Count > 0) {
-      SendInput((uint)list.Count, list.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+      if (list.Count > 0) {
+        SendInput((uint)list.Count, list.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+      }
+      if (end < text.Length) {
+        System.Threading.Thread.Sleep(6);
+      }
     }
   }
 
@@ -333,9 +357,13 @@ function Get-WindowEntry($hWnd, $fg) {
   [JarvisWin32]::GetWindowThreadProcessId($hWnd, [ref]$procId) | Out-Null
   $procName = 'unknown'
   try { $procName = (Get-Process -Id $procId -ErrorAction Stop).ProcessName } catch {}
+  $clsSb = New-Object System.Text.StringBuilder 256
+  [JarvisWin32]::GetClassName($hWnd, $clsSb, $clsSb.Capacity) | Out-Null
+  $clsName = $clsSb.ToString()
   return [PSCustomObject]@{
     handle = $hWnd.ToInt64().ToString()
     title = $title
+    className = $clsName
     processName = $procName
     pid = [int]$procId
     bounds = @{ x = $rect.Left; y = $rect.Top; width = $w; height = $h }
@@ -638,7 +666,12 @@ function Invoke-QueryUiaElements($p) {
   $out = New-Object System.Collections.ArrayList
   $idx = 0
   $visited = 0
-  while ($queue.Count -gt 0 -and $out.Count -lt $maxEls -and $visited -lt 450) {
+  $fgClsSb = New-Object System.Text.StringBuilder 256
+  [JarvisWin32]::GetClassName($fg, $fgClsSb, $fgClsSb.Capacity) | Out-Null
+  $isNativeDialog = ($fgClsSb.ToString() -eq '#32770')
+  $maxDepth = if ($isNativeDialog) { 10 } else { 7 }
+  $maxVisited = if ($isNativeDialog) { 750 } else { 450 }
+  while ($queue.Count -gt 0 -and $out.Count -lt $maxEls -and $visited -lt $maxVisited) {
     $pair = $queue.Dequeue()
     $el = $pair[0]
     $depth = $pair[1]
@@ -687,7 +720,7 @@ function Invoke-QueryUiaElements($p) {
           })
         }
       }
-      if ($depth -lt 7) {
+      if ($depth -lt $maxDepth) {
         $child = $walker.GetFirstChild($el)
         $sib = 0
         while ($null -ne $child -and $sib -lt 45) {
@@ -699,6 +732,84 @@ function Invoke-QueryUiaElements($p) {
     } catch {}
   }
   return ,$out
+}
+
+function Invoke-DriveNativeFileDialog($p) {
+  $fg = [JarvisWin32]::GetForegroundWindow()
+  if ($fg -eq [IntPtr]::Zero) { return @{ ok = $false; method = 'none'; error = 'No foreground window.' } }
+  $clsSb = New-Object System.Text.StringBuilder 256
+  [JarvisWin32]::GetClassName($fg, $clsSb, $clsSb.Capacity) | Out-Null
+  $clsName = $clsSb.ToString()
+  $root = $null
+  try { $root = [System.Windows.Automation.AutomationElement]::FromHandle($fg) } catch {}
+  if ($null -eq $root) { return @{ ok = $false; method = 'none'; error = 'UIA root unavailable for dialog.' } }
+
+  $valueToSet = [string]$p.selectedValue
+  $confirm = ($p.confirm -ne $false)
+
+  $fileInput = $null
+  $confirmBtn = $null
+  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+  $queue = New-Object System.Collections.Queue
+  $queue.Enqueue(@($root, 0))
+  $visited = 0
+  while ($queue.Count -gt 0 -and $visited -lt 700) {
+    $pair = $queue.Dequeue()
+    $el = $pair[0]; $depth = $pair[1]; $visited++
+    try {
+      $aid = [string]$el.Current.AutomationId
+      $nm = ([string]$el.Current.Name).Trim()
+      $ct = $el.Current.ControlType.ProgrammaticName.Replace('ControlType.', '').ToLowerInvariant()
+      if ($null -eq $fileInput -and ($ct -eq 'edit' -or $ct -eq 'combobox')) {
+        if ($aid -eq '1148' -or $aid -eq '1152' -or $nm -match '^(file name|filename|folder):?$') {
+          $fileInput = $el
+        }
+      }
+      if ($null -eq $confirmBtn -and $ct -eq 'button') {
+        if ($aid -eq '1' -or $nm -match '^(open|save|select folder|choose|upload|ok)$') {
+          $confirmBtn = $el
+        }
+      }
+      if ($null -ne $fileInput -and $null -ne $confirmBtn) { break }
+      if ($depth -lt 10) {
+        $ch = $walker.GetFirstChild($el); $sib = 0
+        while ($null -ne $ch -and $sib -lt 45) {
+          $queue.Enqueue(@($ch, ($depth + 1)))
+          $ch = $walker.GetNextSibling($ch); $sib++
+        }
+      }
+    } catch {}
+  }
+
+  $valueSet = $false
+  $invoked = $false
+  if ($null -ne $fileInput -and -not [string]::IsNullOrWhiteSpace($valueToSet)) {
+    try {
+      $vp = $null
+      if ($fileInput.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {
+        $vp.SetValue($valueToSet)
+        $valueSet = $true
+      }
+    } catch {}
+  }
+  if ($valueSet -and $confirm -and $null -ne $confirmBtn) {
+    Start-Sleep -Milliseconds 120
+    try {
+      $ip = $null
+      if ($confirmBtn.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {
+        $ip.Invoke()
+        $invoked = $true
+      }
+    } catch {}
+  }
+
+  return @{
+    ok = ($valueSet -and (-not $confirm -or $invoked))
+    method = if ($valueSet -and $invoked) { 'uia_value_and_invoke' } elseif ($valueSet) { 'uia_value_only' } else { 'uia_unavailable' }
+    className = $clsName
+    valueSet = $valueSet
+    invoked = $invoked
+  }
 }
 
 function Invoke-InspectBrowserContext {
@@ -1146,6 +1257,7 @@ export function buildWarmWorkerBootstrapScript() {
 ${PS_FUNCTIONS_BLOCK}
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 [Console]::InputEncoding = [System.Text.Encoding]::UTF8
+[JarvisWin32]::EnsurePerMonitorDpiAware()
 Write-Output '@@JARVIS_READY@@'
 while (($line = [Console]::In.ReadLine()) -ne $null) {
   if ([string]::IsNullOrWhiteSpace($line)) { continue }
@@ -1163,6 +1275,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     elseif ($cmd -eq 'inspectSearchState') { $res = (Invoke-InspectSearchState) }
     elseif ($cmd -eq 'inspectBrowserContext') { $res = @(Invoke-InspectBrowserContext) }
     elseif ($cmd -eq 'queryUia') { $res = @(Invoke-QueryUiaElements $p) }
+    elseif ($cmd -eq 'driveNativeFileDialog') { $res = (Invoke-DriveNativeFileDialog $p) }
     elseif ($cmd -eq 'waitForWindowEvent') { $res = (Invoke-WaitForWindowEvent $p) }
     elseif ($cmd -eq 'mouseAction') { $res = (Invoke-MouseAction $p) }
     elseif ($cmd -eq 'keyboardAction') { $res = (Invoke-KeyboardAction $p) }
@@ -1458,6 +1571,12 @@ export const win32Driver = {
   async queryUiaElements(maxElements = 75) {
     const res = await warmWin32Worker.call('queryUia', { maxElements }, 6000);
     return Array.isArray(res) ? res : res ? [res] : [];
+  },
+  async driveNativeFileDialog(params) {
+    if (!isWindowsHost()) {
+      return { ok: false, method: 'non_windows', error: 'Native #32770 file dialog UIA requires Windows.' };
+    }
+    return warmWin32Worker.call('driveNativeFileDialog', params || {}, 7000);
   },
   async mouseAction(params) {
     return warmWin32Worker.call('mouseAction', params || {}, 5000);

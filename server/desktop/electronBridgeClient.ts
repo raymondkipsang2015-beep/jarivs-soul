@@ -194,6 +194,19 @@ export const electronBridgeClient = {
   async queryUiaElements(maxElements = 75): Promise<UiElementNode[]> {
     return callElectronBridge('queryUia', { maxElements });
   },
+  async driveNativeFileDialog(params: {
+    selectedValue: string;
+    confirm?: boolean;
+  }): Promise<{
+    ok: boolean;
+    method: string;
+    className?: string;
+    valueSet?: boolean;
+    invoked?: boolean;
+    error?: string;
+  }> {
+    return callElectronBridge('driveNativeFileDialog', { ...params });
+  },
   async mouseAction(params: MouseActionParams): Promise<{ ok: boolean; cursor?: { x: number; y: number } }> {
     return callElectronBridge('mouseAction', { ...params });
   },

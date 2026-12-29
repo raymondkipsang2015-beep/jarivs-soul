@@ -223,7 +223,11 @@ export function detectWindowsFileDialog(
         : 'open';
   }
 
-  const isDialog = kind !== 'none' || Boolean(fileNameInput && confirmButton && cancelButton);
+  const isNativeClass32770 = windowInfo?.className === '#32770';
+  const isDialog =
+    isNativeClass32770 ||
+    kind !== 'none' ||
+    Boolean(fileNameInput && confirmButton && cancelButton);
   const allowsMultiple =
     kind === 'open' && !/\bsingle\b/i.test(lowTitle);
 
@@ -433,26 +437,43 @@ export async function driveWindowsFileDialog(params: {
       ? path.resolve(params.targetDirectory || params.filePaths[0] || '')
       : formatWindowsMultiFileSelection(params.filePaths);
 
-  await serializedInputQueue.enqueue(`Select file(s) in ${params.mode} dialog`, async () => {
-    if (dialog.fileNameInput) {
-      const cx = Math.round(dialog.fileNameInput.bounds.x + dialog.fileNameInput.bounds.width / 2);
-      const cy = Math.round(dialog.fileNameInput.bounds.y + dialog.fileNameInput.bounds.height / 2);
-      await electronBridgeClient.mouseAction({ action: 'click', x: cx, y: cy });
-      await electronBridgeClient.keyboardAction({ action: 'hotkey', keys: ['ctrl', 'a'] });
-    } else {
-      await electronBridgeClient.keyboardAction({ action: 'hotkey', keys: ['alt', 'n'] });
-      await electronBridgeClient.keyboardAction({ action: 'hotkey', keys: ['ctrl', 'a'] });
+  let usedStrategy = 'uia_plus_keyboard';
+  let uiaDirectOk = false;
+  try {
+    const uiaDirect = await electronBridgeClient.driveNativeFileDialog({
+      selectedValue,
+      confirm: true,
+    });
+    if (uiaDirect?.ok) {
+      uiaDirectOk = true;
+      usedStrategy = uiaDirect.method || 'uia_value_and_invoke';
     }
-    await electronBridgeClient.keyboardAction({ action: 'type_text', text: selectedValue });
-    await new Promise((r) => setTimeout(r, 120));
-    if (dialog.confirmButton) {
-      const bx = Math.round(dialog.confirmButton.bounds.x + dialog.confirmButton.bounds.width / 2);
-      const by = Math.round(dialog.confirmButton.bounds.y + dialog.confirmButton.bounds.height / 2);
-      await electronBridgeClient.mouseAction({ action: 'click', x: bx, y: by });
-    } else {
-      await electronBridgeClient.keyboardAction({ action: 'press_key', key: 'enter' });
-    }
-  });
+  } catch {
+    // Fall through to keyboard + click fallback for custom non-UIA dialogs
+  }
+
+  if (!uiaDirectOk) {
+    await serializedInputQueue.enqueue(`Select file(s) in ${params.mode} dialog`, async () => {
+      if (dialog.fileNameInput) {
+        const cx = Math.round(dialog.fileNameInput.bounds.x + dialog.fileNameInput.bounds.width / 2);
+        const cy = Math.round(dialog.fileNameInput.bounds.y + dialog.fileNameInput.bounds.height / 2);
+        await electronBridgeClient.mouseAction({ action: 'click', x: cx, y: cy });
+        await electronBridgeClient.keyboardAction({ action: 'hotkey', keys: ['ctrl', 'a'] });
+      } else {
+        await electronBridgeClient.keyboardAction({ action: 'hotkey', keys: ['alt', 'n'] });
+        await electronBridgeClient.keyboardAction({ action: 'hotkey', keys: ['ctrl', 'a'] });
+      }
+      await electronBridgeClient.keyboardAction({ action: 'type_text', text: selectedValue });
+      await new Promise((r) => setTimeout(r, 120));
+      if (dialog.confirmButton) {
+        const bx = Math.round(dialog.confirmButton.bounds.x + dialog.confirmButton.bounds.width / 2);
+        const by = Math.round(dialog.confirmButton.bounds.y + dialog.confirmButton.bounds.height / 2);
+        await electronBridgeClient.mouseAction({ action: 'click', x: bx, y: by });
+      } else {
+        await electronBridgeClient.keyboardAction({ action: 'press_key', key: 'enter' });
+      }
+    });
+  }
 
   await new Promise((r) => setTimeout(r, 450));
   const afterFg = await electronBridgeClient.inspectForegroundWindow();
@@ -463,7 +484,7 @@ export async function driveWindowsFileDialog(params: {
     return {
       ok: false,
       mode: params.mode,
-      strategy: 'uia_plus_keyboard',
+      strategy: usedStrategy,
       selectedValue,
       dialogDetected: afterDialog,
       verified: false,
@@ -480,7 +501,7 @@ export async function driveWindowsFileDialog(params: {
   return {
     ok: verified,
     mode: params.mode,
-    strategy: 'uia_plus_keyboard',
+    strategy: usedStrategy,
     selectedValue,
     dialogDetected: afterDialog,
     verified,

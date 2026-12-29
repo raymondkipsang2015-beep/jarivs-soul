@@ -28,6 +28,7 @@ import {
   UiElementNode,
   WindowInfo,
 } from '../types/jarvis';
+import { WindowsDesktopControls } from './WindowsDesktopControls';
 
 interface DesktopAgentPanelProps {
   status: DesktopRuntimeStatus | null;
@@ -1059,6 +1060,8 @@ export const DesktopAgentPanel: React.FC<DesktopAgentPanelProps> = ({
           </div>
         </div>
       </div>
+
+      <WindowsDesktopControls />
     </div>
   );
 };

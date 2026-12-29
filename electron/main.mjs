@@ -515,6 +515,10 @@ async function handleBridgeAction(method, payload = {}) {
       return win32Driver.isWindowsHost()
         ? win32Driver.queryUiaElements(payload.maxElements || 75)
         : [];
+    case 'driveNativeFileDialog':
+      return win32Driver.isWindowsHost()
+        ? win32Driver.driveNativeFileDialog(payload)
+        : { ok: false, method: 'non_windows', error: 'Native #32770 file dialog UIA requires Windows.' };
     case 'mouseAction':
       return win32Driver.mouseAction(payload);
     case 'keyboardAction':
@@ -1071,6 +1075,9 @@ function registerIpcHandlers() {
   ipcMain.handle('jarvis:wait-for-window-event', (_e, opts) => handleBridgeAction('waitForWindowEvent', opts));
   ipcMain.handle('jarvis:list-apps', () => handleBridgeAction('listApps'));
   ipcMain.handle('jarvis:query-uia', (_e, opts) => handleBridgeAction('queryUia', opts));
+  ipcMain.handle('jarvis:drive-native-file-dialog', (_e, opts) =>
+    handleBridgeAction('driveNativeFileDialog', opts),
+  );
   ipcMain.handle('jarvis:mouse-action', (_e, params) => handleBridgeAction('mouseAction', params));
   ipcMain.handle('jarvis:keyboard-action', (_e, params) => handleBridgeAction('keyboardAction', params));
   ipcMain.handle('jarvis:app-control', (_e, params) => handleBridgeAction('appControl', params));

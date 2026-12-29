@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld('jarvisDesktop', {
   waitForWindowEvent: (options) => ipcRenderer.invoke('jarvis:wait-for-window-event', options || {}),
   listInstalledApps: () => ipcRenderer.invoke('jarvis:list-apps'),
   queryUiaElements: (options) => ipcRenderer.invoke('jarvis:query-uia', options || {}),
+  driveNativeFileDialog: (params) => ipcRenderer.invoke('jarvis:drive-native-file-dialog', params || {}),
   mouseAction: (params) => ipcRenderer.invoke('jarvis:mouse-action', params),
   keyboardAction: (params) => ipcRenderer.invoke('jarvis:keyboard-action', params),
   appControl: (params) => ipcRenderer.invoke('jarvis:app-control', params),

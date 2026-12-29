@@ -98,6 +98,7 @@ export interface WindowInfo {
   isMaximized: boolean;
   isForeground: boolean;
   isResponding: boolean;
+  className?: string;
 }
 
 export interface InstalledAppInfo {

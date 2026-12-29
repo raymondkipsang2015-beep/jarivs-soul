@@ -62,10 +62,22 @@
       "eng.traineddata",
       "package.json"
     ],
+    "asarUnpack": [
+      "dist-server/**/*",
+      "electron/**/*",
+      "eng.traineddata"
+    ],
     "win": {
       "target": [
         "nsis"
       ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Jarvis-Soul"
     }
   }
 }

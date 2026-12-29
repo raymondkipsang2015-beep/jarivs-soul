@@ -44,6 +44,7 @@ function makeWindow(overrides: Partial<WindowInfo>): WindowInfo {
     isMinimized: overrides.isMinimized ?? false,
     isMaximized: overrides.isMaximized ?? false,
     bounds: overrides.bounds || { x: 0, y: 0, width: 1280, height: 720 },
+    ...(overrides.className !== undefined ? { className: overrides.className } : {}),
   };
 }
 
@@ -522,6 +523,36 @@ describe('Unified Autonomous Recovery & Modular Tool Hub', () => {
       if (prevEnv === undefined) delete process.env.JARVIS_DATA_DIR;
       else process.env.JARVIS_DATA_DIR = prevEnv;
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('detects native Windows #32770 dialogs by className and packages real Win32 DPI/UIA dialog automation', async () => {
+    const customTitleDialog = detectWindowsFileDialog(
+      makeWindow({ title: 'Select Attachment', className: '#32770' }),
+      [],
+    );
+    expect(customTitleDialog.isDialog).toBe(true);
+
+    const { buildWarmWorkerBootstrapScript } = await import('../electron/win32Bridge.mjs');
+    const ps = buildWarmWorkerBootstrapScript();
+    expect(ps).toContain('EnsurePerMonitorDpiAware');
+    expect(ps).toContain('SetProcessDpiAwarenessContext');
+    expect(ps).toContain('GetClassName');
+    expect(ps).toContain('Invoke-DriveNativeFileDialog');
+    expect(ps).toContain("elseif ($cmd -eq 'driveNativeFileDialog')");
+    expect(ps).toContain('chunkChars = 16');
+    expect(ps).toContain('#32770');
+
+    const { findBundledServerEntry } = await import('../electron/serverLauncher.mjs');
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-asar-'));
+    try {
+      const asarDir = path.join(tmpRoot, 'resources', 'app.asar');
+      const unpackedEntry = path.join(tmpRoot, 'resources', 'app.asar.unpacked', 'dist-server', 'server.mjs');
+      fs.mkdirSync(path.dirname(unpackedEntry), { recursive: true });
+      fs.writeFileSync(unpackedEntry, '// server entry');
+      expect(findBundledServerEntry(asarDir)).toBe(unpackedEntry);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

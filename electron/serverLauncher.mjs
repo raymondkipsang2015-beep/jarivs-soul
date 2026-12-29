@@ -12,7 +12,16 @@ export function isLocalServerUrl(serverUrl) {
 }
 
 export function findBundledServerEntry(appRootDir) {
+  const unpackedRoot = appRootDir.endsWith('app.asar')
+    ? appRootDir.replace(/app\.asar$/, 'app.asar.unpacked')
+    : null;
   const candidates = [
+    ...(unpackedRoot
+      ? [
+          path.join(unpackedRoot, 'dist-server', 'server.mjs'),
+          path.join(unpackedRoot, 'dist-server', 'server.js'),
+        ]
+      : []),
     path.join(appRootDir, 'dist-server', 'server.mjs'),
     path.join(appRootDir, 'dist-server', 'server.js'),
   ];
