@@ -208,21 +208,36 @@ const runsStore = new Map<string, PipelineRun>();
 async function generateWithRetry(
   ai: GoogleGenAI | null,
   req: Parameters<GoogleGenAI['models']['generateContent']>[0],
-  _maxAttempts = 4,
-  perAttemptTimeoutMs = 25000,
+  maxAttempts = 3,
+  perAttemptTimeoutMs = 45000,
 ) {
-  return generateUnifiedContent(ai, {
-    model: typeof req.model === 'string' ? req.model : 'gemini-4-hydrogen',
-    contents: req.contents,
-    config: req.config as {
-      systemInstruction?: string;
-      responseMimeType?: string;
-      responseSchema?: unknown;
-      tools?: unknown[];
-      toolConfig?: unknown;
-    },
-    timeoutMs: perAttemptTimeoutMs,
-  });
+  let lastErr: unknown;
+  const attempts = Math.max(1, Math.min(4, maxAttempts));
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      return await generateUnifiedContent(ai, {
+        model: typeof req.model === 'string' ? req.model : 'gemini-4-hydrogen',
+        contents: req.contents,
+        config: req.config as {
+          systemInstruction?: string;
+          responseMimeType?: string;
+          responseSchema?: unknown;
+          tools?: unknown[];
+          toolConfig?: unknown;
+        },
+        timeoutMs: perAttemptTimeoutMs,
+      });
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const retryable = /timeout|timed out|503|429|unavailable|overloaded|econnreset|fetch failed/i.test(msg);
+      if (!retryable || i >= attempts) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 900 * i));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Skill Forge AI generation failed.');
 }
 
 export function getPipelineDirs(rootDir: string) {
@@ -287,19 +302,28 @@ function updateStage(
 }
 
 function readPackageJsonDeps(rootDir: string): Record<string, string> {
-  try {
-    const raw = fs.readFileSync(path.resolve(rootDir, 'package.json'), 'utf8');
-    const pkg = JSON.parse(raw) as {
-      dependencies?: Record<string, string>;
-      devDependencies?: Record<string, string>;
-    };
-    return {
-      ...(pkg.dependencies || {}),
-      ...(pkg.devDependencies || {}),
-    };
-  } catch {
-    return {};
+  const candidates = [
+    path.resolve(rootDir, 'package.json'),
+    process.env.JARVIS_APP_ROOT ? path.resolve(process.env.JARVIS_APP_ROOT, 'package.json') : '',
+    path.resolve(process.cwd(), 'package.json'),
+  ].filter(Boolean);
+  for (const pkgPath of candidates) {
+    try {
+      if (!fs.existsSync(pkgPath)) continue;
+      const raw = fs.readFileSync(pkgPath, 'utf8');
+      const pkg = JSON.parse(raw) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      return {
+        ...(pkg.dependencies || {}),
+        ...(pkg.devDependencies || {}),
+      };
+    } catch {
+      // try next candidate
+    }
   }
+  return {};
 }
 
 function listDirectoriesSafe(dirPath: string): string[] {
@@ -671,7 +695,7 @@ export function runStaticSecurityInspection(
   // 1. Syntax check
   const sanitized = code
     .replace(/^\s*export\s+default\s+/gm, '')
-    .replace(/^\s*export\s+(?=function\s+run\b)/gm, '');
+    .replace(/^\s*export\s+(?=async\s+function\s+run\b|function\s+run\b)/gm, '');
   try {
     new vm.Script(`"use strict";\n${sanitized}`);
     checks.push({ check: 'ES2022 Syntax Validation', passed: true, detail: 'Valid JavaScript syntax.' });
@@ -828,6 +852,112 @@ export function getActiveSkillFiles(rootDir: string, slug: string): Record<strin
     }
   }
   return out;
+}
+
+export interface ActiveSkillRecord {
+  name: string;
+  slug: string;
+  version: string;
+  description: string;
+  instruction: string;
+  kind: 'executable';
+  code: string;
+  parametersJson: string;
+  approvedDependencies: string[];
+  grantedPermissions: SkillPermissionKey[];
+  activeDir: string;
+  enabled: boolean;
+}
+
+export function listActiveSkills(rootDir: string): ActiveSkillRecord[] {
+  const { activeRoot } = getPipelineDirs(rootDir);
+  const dirs = listDirectoriesSafe(activeRoot);
+  const skills: ActiveSkillRecord[] = [];
+
+  for (const dirName of dirs) {
+    try {
+      const bundleDir = resolveInside(activeRoot, dirName);
+      const check = verifyRegistryBundle(bundleDir);
+      if (!check.ok) continue;
+
+      const cfg = JSON.parse(fs.readFileSync(path.join(bundleDir, 'skill.config.json'), 'utf8')) as {
+        name?: string;
+        slug?: string;
+        version?: string;
+        description?: string;
+        instruction?: string;
+        approvedDependencies?: string[];
+        grantedPermissions?: SkillPermissionKey[];
+        parametersJson?: string;
+      };
+      const code = fs.readFileSync(path.join(bundleDir, 'index.mjs'), 'utf8');
+      if (!cfg.name || !cfg.slug || !code.trim()) continue;
+
+      skills.push({
+        name: String(cfg.name).slice(0, 80),
+        slug: slugify(cfg.slug),
+        version: String(cfg.version || '1.0.0'),
+        description: String(cfg.description || cfg.name).slice(0, 300),
+        instruction: String(cfg.instruction || `Invoke ${cfg.name} when appropriate.`).slice(0, 2000),
+        kind: 'executable',
+        code: code.slice(0, 8000),
+        parametersJson: String(cfg.parametersJson || '{"type":"OBJECT","properties":{}}').slice(0, 3000),
+        approvedDependencies: Array.isArray(cfg.approvedDependencies) ? cfg.approvedDependencies : [],
+        grantedPermissions:
+          Array.isArray(cfg.grantedPermissions) && cfg.grantedPermissions.length > 0
+            ? cfg.grantedPermissions
+            : ['pure_compute'],
+        activeDir: `skills-active/${dirName}`,
+        enabled: true,
+      });
+    } catch {
+      // skip invalid bundle
+    }
+  }
+
+  return skills.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export async function executeActiveSkillBySlug(
+  rootDir: string,
+  slugOrName: string,
+  args: Record<string, unknown> = {},
+  timeoutMs = 1500,
+): Promise<{
+  ok: boolean;
+  found: boolean;
+  skill?: { name: string; slug: string; version: string };
+  result?: unknown;
+  error?: string;
+  durationMs: number;
+  sandboxFilesAfter?: string[];
+}> {
+  const needle = slugOrName.trim().toLowerCase();
+  const needleSlug = slugify(slugOrName);
+  const match = listActiveSkills(rootDir).find(
+    (s) => s.slug === needleSlug || s.name.toLowerCase() === needle,
+  );
+  if (!match) {
+    return {
+      ok: false,
+      found: false,
+      error: `Active skill "${slugOrName}" was not found in skills-active/.`,
+      durationMs: 0,
+    };
+  }
+  const { workspaceRoot } = getPipelineDirs(rootDir);
+  const workspaceDir = resolveInside(workspaceRoot, match.slug);
+  const execRes = await executeSkillCodeInSandbox(match.code, args, {
+    approvedDependencies: match.approvedDependencies,
+    grantedPermissions: match.grantedPermissions,
+    workspaceDir,
+    timeoutMs,
+  });
+  return {
+    ...execRes,
+    found: true,
+    skill: { name: match.name, slug: match.slug, version: match.version },
+  };
 }
 
 export function getActiveSkillConfigByName(

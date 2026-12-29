@@ -42,6 +42,7 @@ export async function probeServerHealth(serverUrl, timeoutMs = 1200) {
 export async function ensureBackendServerRunning({
   serverUrl,
   appRootDir,
+  dataDir,
   execPath = process.execPath,
   env = process.env,
 }) {
@@ -74,6 +75,8 @@ export async function ensureBackendServerRunning({
       ELECTRON_RUN_AS_NODE: '1',
       NODE_ENV: 'production',
       PORT: targetPort,
+      JARVIS_APP_ROOT: appRootDir,
+      JARVIS_DATA_DIR: dataDir || appRootDir,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,

@@ -14,6 +14,9 @@ interface NeuralOrbCanvasProps {
   intensity?: number;
   reducedMotion?: boolean;
   label?: string;
+  micActive?: boolean;
+  cameraActive?: boolean;
+  onHoverOrbChange?: (insideOrb: boolean) => void;
   onPrimaryClick: () => void;
   onOpenMenu: () => void;
   onDragDelta: (dx: number, dy: number) => void;
@@ -24,6 +27,7 @@ interface PaletteSpec {
   core: [number, number, number];
   accent: [number, number, number];
   glow: [number, number, number];
+  secondaryArc: [number, number, number];
   speed: number;
   pulseFreq: number;
   jitter: number;
@@ -33,66 +37,73 @@ interface PaletteSpec {
 const STATE_PALETTES: Record<OrbVisualState, PaletteSpec> = {
   idle: {
     core: [56, 189, 248],
-    accent: [37, 99, 235],
-    glow: [59, 130, 246],
-    speed: 0.45,
-    pulseFreq: 1.4,
+    accent: [220, 38, 38],
+    glow: [37, 99, 235],
+    secondaryArc: [239, 68, 68],
+    speed: 0.55,
+    pulseFreq: 1.5,
     jitter: 0,
-    waveIntensity: 0.12,
+    waveIntensity: 0.16,
   },
   listening: {
-    core: [103, 232, 249],
-    accent: [6, 182, 212],
-    glow: [34, 211, 238],
-    speed: 0.85,
-    pulseFreq: 2.6,
+    core: [34, 211, 238],
+    accent: [244, 63, 94],
+    glow: [59, 130, 246],
+    secondaryArc: [251, 113, 133],
+    speed: 0.95,
+    pulseFreq: 2.8,
     jitter: 0,
-    waveIntensity: 0.9,
+    waveIntensity: 0.92,
   },
   thinking: {
-    core: [165, 180, 252],
-    accent: [99, 102, 241],
-    glow: [129, 140, 248],
-    speed: 1.25,
-    pulseFreq: 2.3,
+    core: [96, 165, 250],
+    accent: [225, 29, 72],
+    glow: [99, 102, 241],
+    secondaryArc: [244, 63, 94],
+    speed: 1.35,
+    pulseFreq: 2.5,
     jitter: 0,
-    waveIntensity: 0.35,
+    waveIntensity: 0.42,
   },
   desktop_action: {
-    core: [216, 180, 254],
-    accent: [147, 51, 234],
-    glow: [168, 85, 247],
-    speed: 2.15,
-    pulseFreq: 4.2,
-    jitter: 0.018,
-    waveIntensity: 0.72,
+    core: [59, 130, 246],
+    accent: [239, 68, 68],
+    glow: [220, 38, 38],
+    secondaryArc: [252, 165, 165],
+    speed: 2.25,
+    pulseFreq: 4.3,
+    jitter: 0.016,
+    waveIntensity: 0.78,
   },
   speaking: {
-    core: [110, 231, 183],
-    accent: [16, 185, 129],
-    glow: [52, 211, 153],
-    speed: 1.35,
-    pulseFreq: 3.1,
+    core: [103, 232, 249],
+    accent: [239, 68, 68],
+    glow: [14, 165, 233],
+    secondaryArc: [248, 113, 113],
+    speed: 1.45,
+    pulseFreq: 3.3,
     jitter: 0,
     waveIntensity: 1.0,
   },
   skill_forging: {
     core: [253, 224, 71],
-    accent: [245, 158, 11],
-    glow: [251, 191, 36],
-    speed: 1.65,
-    pulseFreq: 3.0,
+    accent: [37, 99, 235],
+    glow: [239, 68, 68],
+    secondaryArc: [96, 165, 250],
+    speed: 1.7,
+    pulseFreq: 3.1,
     jitter: 0.008,
-    waveIntensity: 0.65,
+    waveIntensity: 0.68,
   },
   error: {
     core: [254, 165, 165],
-    accent: [239, 68, 68],
-    glow: [248, 113, 113],
-    speed: 1.9,
-    pulseFreq: 5.5,
+    accent: [220, 38, 38],
+    glow: [239, 68, 68],
+    secondaryArc: [254, 202, 202],
+    speed: 2.0,
+    pulseFreq: 5.8,
     jitter: 0.045,
-    waveIntensity: 0.85,
+    waveIntensity: 0.9,
   },
 };
 
@@ -172,6 +183,9 @@ export const NeuralOrbCanvas: React.FC<NeuralOrbCanvasProps> = ({
   intensity = 1,
   reducedMotion = false,
   label = 'Ready',
+  micActive = false,
+  cameraActive = false,
+  onHoverOrbChange,
   onPrimaryClick,
   onOpenMenu,
   onDragDelta,
@@ -180,6 +194,7 @@ export const NeuralOrbCanvas: React.FC<NeuralOrbCanvasProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [hovered, setHovered] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const lastInsideRef = useRef(false);
 
   const dragRef = useRef<{
     active: boolean;
@@ -235,6 +250,9 @@ export const NeuralOrbCanvas: React.FC<NeuralOrbCanvasProps> = ({
       glowR: initialPalette.glow[0],
       glowG: initialPalette.glow[1],
       glowB: initialPalette.glow[2],
+      secR: initialPalette.secondaryArc[0],
+      secG: initialPalette.secondaryArc[1],
+      secB: initialPalette.secondaryArc[2],
       speed: initialPalette.speed,
       pulseFreq: initialPalette.pulseFreq,
       jitter: initialPalette.jitter,
@@ -290,6 +308,9 @@ export const NeuralOrbCanvas: React.FC<NeuralOrbCanvasProps> = ({
       animState.glowR = lerp(animState.glowR, pal.glow[0], colorBlend);
       animState.glowG = lerp(animState.glowG, pal.glow[1], colorBlend);
       animState.glowB = lerp(animState.glowB, pal.glow[2], colorBlend);
+      animState.secR = lerp(animState.secR, pal.secondaryArc[0], colorBlend);
+      animState.secG = lerp(animState.secG, pal.secondaryArc[1], colorBlend);
+      animState.secB = lerp(animState.secB, pal.secondaryArc[2], colorBlend);
       animState.speed = lerp(animState.speed, pal.speed, colorBlend);
       animState.pulseFreq = lerp(animState.pulseFreq, pal.pulseFreq, colorBlend);
       animState.jitter = lerp(animState.jitter, pal.jitter, colorBlend);
@@ -325,8 +346,9 @@ export const NeuralOrbCanvas: React.FC<NeuralOrbCanvasProps> = ({
       const coreRgb = `${Math.round(animState.coreR)}, ${Math.round(animState.coreG)}, ${Math.round(animState.coreB)}`;
       const accRgb = `${Math.round(animState.accR)}, ${Math.round(animState.accG)}, ${Math.round(animState.accB)}`;
       const glowRgb = `${Math.round(animState.glowR)}, ${Math.round(animState.glowG)}, ${Math.round(animState.glowB)}`;
+      const secRgb = `${Math.round(animState.secR)}, ${Math.round(animState.secG)}, ${Math.round(animState.secB)}`;
 
-      // 1. Outer volumetric aura
+      // 1. Outer dual-hue blue/red volumetric aura
       const auraGrad = ctx.createRadialGradient(
         cx + jitterOffset,
         cy + jitterY,
@@ -335,13 +357,36 @@ export const NeuralOrbCanvas: React.FC<NeuralOrbCanvasProps> = ({
         cy + jitterY,
         radius * 1.48,
       );
-      auraGrad.addColorStop(0, `rgba(${glowRgb}, ${0.36 * currIntensity})`);
-      auraGrad.addColorStop(0.55, `rgba(${accRgb}, ${0.18 * currIntensity})`);
+      auraGrad.addColorStop(0, `rgba(${glowRgb}, ${0.42 * currIntensity})`);
+      auraGrad.addColorStop(0.55, `rgba(${accRgb}, ${0.24 * currIntensity})`);
       auraGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
       ctx.fillStyle = auraGrad;
       ctx.beginPath();
       ctx.arc(cx + jitterOffset, cy + jitterY, radius * 1.48, 0, Math.PI * 2);
       ctx.fill();
+
+      // 1b. Counter-rotating futuristic blue & red outer 3D gyroscopic arcs
+      ctx.save();
+      ctx.translate(cx + jitterOffset, cy + jitterY);
+      ctx.rotate(animState.time * (0.9 * animState.speed));
+      ctx.strokeStyle = `rgba(${coreRgb}, 0.72)`;
+      ctx.lineWidth = 1.65;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, radius * 1.18, radius * 0.88, 0.35, 0, Math.PI * 0.92);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(0, 0, radius * 1.18, radius * 0.88, 0.35, Math.PI, Math.PI * 1.72);
+      ctx.stroke();
+      ctx.rotate(-animState.time * (1.85 * animState.speed));
+      ctx.strokeStyle = `rgba(${secRgb}, 0.8)`;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, radius * 1.08, radius * 1.22, -0.55, 0.2, Math.PI * 1.05);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(0, 0, radius * 1.08, radius * 1.22, -0.55, Math.PI + 0.35, Math.PI * 1.92);
+      ctx.stroke();
+      ctx.restore();
 
       // 2. State-specific energy waves / rings
       if (currState === 'listening' || currState === 'speaking') {
@@ -609,14 +654,33 @@ export const NeuralOrbCanvas: React.FC<NeuralOrbCanvasProps> = ({
     setDragging(false);
   };
 
+  const updateCircularHover = (e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const dx = e.clientX - (rect.left + rect.width / 2);
+    const dy = e.clientY - (rect.top + rect.height / 2);
+    const hitRadius = sizePx * 0.56 + 4;
+    const inside = Math.hypot(dx, dy) <= hitRadius || Boolean(dragRef.current?.active);
+    if (inside !== lastInsideRef.current) {
+      lastInsideRef.current = inside;
+      setHovered(inside);
+      onHoverOrbChange?.(inside);
+    }
+  };
+
   return (
     <div
       role="button"
       tabIndex={0}
       aria-label={`Jarvis-Soul Neural Orb — ${label}`}
       title={`${label} · Click to toggle microphone or acknowledge alert · Right-click for menu · Drag to move`}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
+      onMouseMove={updateCircularHover}
+      onMouseLeave={() => {
+        if (!dragRef.current?.active) {
+          lastInsideRef.current = false;
+          setHovered(false);
+          onHoverOrbChange?.(false);
+        }
+      }}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -634,7 +698,7 @@ export const NeuralOrbCanvas: React.FC<NeuralOrbCanvasProps> = ({
           onOpenMenu();
         }
       }}
-      className={`relative select-none outline-none ${dragging ? 'cursor-grabbing' : 'cursor-pointer'}`}
+      className={`relative select-none outline-none ${dragging ? 'cursor-grabbing' : hovered ? 'cursor-pointer' : 'cursor-default'}`}
       style={{ width: windowSize, height: windowSize }}
     >
       <canvas
@@ -642,6 +706,24 @@ export const NeuralOrbCanvas: React.FC<NeuralOrbCanvasProps> = ({
         className="block w-full h-full pointer-events-none"
         style={{ width: windowSize, height: windowSize }}
       />
+
+      {/* Explicit privacy status indicator pips */}
+      {(micActive || cameraActive) && (
+        <div className="absolute bottom-2.5 left-1/2 -translate-x-1/2 flex items-center gap-1.5 pointer-events-none">
+          {micActive && (
+            <span
+              title="Microphone Active"
+              className="w-2.5 h-2.5 rounded-full bg-cyan-400 border border-slate-950 animate-pulse"
+            />
+          )}
+          {cameraActive && (
+            <span
+              title="Camera Active"
+              className="w-2.5 h-2.5 rounded-full bg-rose-500 border border-slate-950 animate-pulse"
+            />
+          )}
+        </div>
+      )}
 
       {hovered && !dragging && (
         <button
@@ -652,7 +734,7 @@ export const NeuralOrbCanvas: React.FC<NeuralOrbCanvasProps> = ({
             e.stopPropagation();
             onOpenMenu();
           }}
-          className="absolute top-1.5 right-1.5 w-5 h-5 rounded-full bg-slate-950/80 border border-white/25 text-slate-200 hover:text-white hover:border-white/60 flex items-center justify-center text-[10px] leading-none shadow-md cursor-pointer"
+          className="absolute top-1.5 right-1.5 w-5 h-5 rounded-full bg-slate-950/85 border border-white/30 text-slate-200 hover:text-white hover:border-white/70 flex items-center justify-center text-[10px] leading-none cursor-pointer"
         >
           •••
         </button>

@@ -1,0 +1,12 @@
+{
+  "name": "CSVStatsCalculator",
+  "slug": "csvstatscalculator",
+  "version": "1.0.0",
+  "description": "Calculates statistical summaries for numeric columns in a CSV string.",
+  "instruction": "Provide a CSV string. The function parses the header and rows to calculate row counts and min, max, and average values for all numeric columns.",
+  "approvedDependencies": [],
+  "grantedPermissions": [
+    "pure_compute"
+  ],
+  "parametersJson": "{\"type\":\"OBJECT\",\"properties\":{\"csv\":{\"type\":\"STRING\",\"description\":\"The CSV formatted string input including headers.\"}},\"required\":[\"csv\"]}"
+}

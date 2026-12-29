@@ -1,8 +1,9 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, globalShortcut, ipcMain, screen, session, shell } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, globalShortcut, ipcMain, Menu, nativeImage, screen, session, shell, Tray } from 'electron';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { win32Driver } from './win32Bridge.mjs';
 import {
@@ -39,11 +40,29 @@ let isQuitting = false;
 let orbSettings = sanitizeOrbSettings(DEFAULT_ORB_SETTINGS);
 let latestOrbState = null;
 let orbStreamAbort = null;
+let tray = null;
+let bridgeHeartbeatTimer = null;
 let localSettingsLoaded = false;
 
 const ORB_MENU_WIDTH = 256;
-const ORB_MENU_HEIGHT = 344;
+const ORB_MENU_HEIGHT = 408;
 const MAX_BRIDGE_BODY_BYTES = 32 * 1024 * 1024;
+
+// Single-instance lock prevents duplicate background Jarvis processes competing for mic/ports
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    } else {
+      createWindow();
+    }
+  });
+}
 const SERVER_ORIGIN = (() => {
   try {
     return new URL(SERVER_URL).origin;
@@ -235,6 +254,140 @@ function focusMainWindowForCommand(command) {
   if (orbWindow && !orbWindow.isDestroyed() && orbSettings.enabled && orbSettings.alwaysOnTop) {
     orbWindow.setAlwaysOnTop(true, 'screen-saver');
   }
+}
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, 'ascii');
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
+}
+
+function createOrbTrayIcon() {
+  const size = 24;
+  const raw = Buffer.alloc(size * (size * 4 + 1));
+  const cx = (size - 1) / 2;
+  const cy = (size - 1) / 2;
+  for (let y = 0; y < size; y++) {
+    const rowStart = y * (size * 4 + 1);
+    raw[rowStart] = 0; // filter none
+    for (let x = 0; x < size; x++) {
+      const dx = x - cx;
+      const dy = y - cy;
+      const d = Math.hypot(dx, dy);
+      const px = rowStart + 1 + x * 4;
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      if (d <= 4.2) {
+        // Luminous white-blue core
+        r = 186; g = 230; b = 253; a = 255;
+      } else if (d <= 7.8) {
+        // Electric blue inner sphere
+        r = 37; g = 99; b = 235; a = 255;
+      } else if (d <= 10.6) {
+        // Futuristic crimson-red outer energy ring
+        r = 239; g = 68; b = 68; a = 245;
+      } else if (d <= 11.4) {
+        r = 248; g = 113; b = 113; a = 110;
+      }
+      raw[px] = r;
+      raw[px + 1] = g;
+      raw[px + 2] = b;
+      raw[px + 3] = a;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  const idat = zlib.deflateSync(raw);
+  const png = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    makePngChunk('IHDR', ihdr),
+    makePngChunk('IDAT', idat),
+    makePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  return nativeImage.createFromBuffer(png);
+}
+
+function dispatchTrayCommand(command) {
+  if (command === 'quit-assistant') {
+    isQuitting = true;
+    app.quit();
+    return;
+  }
+  if (command === 'toggle-orb') {
+    applyOrbSettingsUpdate({ enabled: !orbSettings.enabled }, { pushToServer: true });
+    updateTrayMenu();
+    return;
+  }
+  focusMainWindowForCommand(command);
+  mainWindow?.webContents.send('jarvis:orb-command', { command, payload: {} });
+}
+
+function updateTrayMenu() {
+  if (!tray || tray.isDestroyed()) return;
+  const menu = Menu.buildFromTemplate([
+    { label: 'Jarvis-Soul Always-Awake', enabled: false },
+    { type: 'separator' },
+    { label: 'Open Jarvis-Soul', click: () => dispatchTrayCommand('open-chat') },
+    { label: 'Activate / Stop Voice', click: () => dispatchTrayCommand('activate-voice') },
+    { label: 'Toggle Hands-Free Wake ("Hey Jarvis")', click: () => dispatchTrayCommand('toggle-hands-free') },
+    { label: 'Toggle Camera Vision', click: () => dispatchTrayCommand('toggle-camera') },
+    {
+      label: orbSettings.enabled ? 'Hide Floating Orb' : 'Show Floating Orb',
+      click: () => dispatchTrayCommand('toggle-orb'),
+    },
+    { type: 'separator' },
+    {
+      label: 'Emergency Stop',
+      click: () => {
+        void handleBridgeAction('emergencyStop', { reason: 'System tray emergency stop' });
+        void fetch(`${SERVER_URL}/api/desktop/emergency-stop`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(4000),
+          body: JSON.stringify({ reason: 'System tray emergency stop' }),
+        }).catch(() => undefined);
+      },
+    },
+    { type: 'separator' },
+    { label: 'Quit Jarvis-Soul', click: () => dispatchTrayCommand('quit-assistant') },
+  ]);
+  tray.setContextMenu(menu);
+}
+
+function createSystemTray() {
+  if (tray && !tray.isDestroyed()) return tray;
+  try {
+    tray = new Tray(createOrbTrayIcon());
+    tray.setToolTip('Jarvis-Soul — Always-Awake Assistant');
+    tray.on('click', () => dispatchTrayCommand('open-chat'));
+    updateTrayMenu();
+  } catch {
+    // Non-fatal in headless Linux environments without a system tray daemon
+    tray = null;
+  }
+  return tray;
 }
 
 async function captureDesktopFrame(options = {}) {
@@ -457,8 +610,9 @@ function startLocalHttpBridge() {
 }
 
 async function registerBackendBridge() {
+  if (!bridgePort) return false;
   try {
-    await fetch(`${SERVER_URL}/api/desktop/electron/register`, {
+    const res = await fetch(`${SERVER_URL}/api/desktop/electron/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: AbortSignal.timeout(6000),
@@ -470,12 +624,24 @@ async function registerBackendBridge() {
         emergencyStopHotkey: EMERGENCY_SHORTCUT,
       }),
     });
-    if (localSettingsLoaded) {
+    if (res.ok && localSettingsLoaded) {
       await syncOrbSettingsToServer(orbSettings);
     }
+    return res.ok;
   } catch {
-    // Backend may still be starting; Renderer also passes actions cleanly
+    // Backend may still be starting or restarting; heartbeat retries automatically
+    return false;
   }
+}
+
+function startBridgeHeartbeat() {
+  if (bridgeHeartbeatTimer) clearInterval(bridgeHeartbeatTimer);
+  void registerBackendBridge();
+  bridgeHeartbeatTimer = setInterval(() => {
+    if (isQuitting) return;
+    void registerBackendBridge();
+  }, 15000);
+  bridgeHeartbeatTimer.unref?.();
 }
 
 async function startOrbSseSubscription() {
@@ -554,6 +720,8 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // Keep wake-word monitoring and voice recovery unthrottled when hidden to system tray
+      backgroundThrottling: false,
     },
   });
 
@@ -576,9 +744,16 @@ function createWindow() {
   mainWindow.webContents.on('did-finish-load', () => {
     void registerBackendBridge();
   });
+  mainWindow.on('close', (event) => {
+    // Hide to system tray so wake-word listening, background server, and floating orb remain alive
+    if (!isQuitting && tray && !tray.isDestroyed()) {
+      event.preventDefault();
+      mainWindow?.hide();
+    }
+  });
   mainWindow.on('closed', () => {
     mainWindow = null;
-    if (!isQuitting) {
+    if (!isQuitting && (!tray || tray.isDestroyed())) {
       isQuitting = true;
       orbStreamAbort?.abort();
       if (orbMenuWindow && !orbMenuWindow.isDestroyed()) orbMenuWindow.destroy();
@@ -621,6 +796,8 @@ function createOrbWindow() {
     orbWindow.setAlwaysOnTop(true, 'screen-saver');
   }
   orbWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  // Keep transparent surrounding overlay click-through; orb canvas toggles capture on hover
+  orbWindow.setIgnoreMouseEvents(true, { forward: true });
 
   let orbRetries = 0;
   const orbUrl = `${SERVER_URL}/?view=orb`;
@@ -812,6 +989,10 @@ function setScreenFreezeOverlay(payload = {}) {
     });
     win.setAlwaysOnTop(true, 'screen-saver');
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    attachWindowNavigationGuards(win, { allowAuthPopups: false });
+    win.on('closed', () => {
+      freezeOverlayWindows = freezeOverlayWindows.filter((w) => w !== win);
+    });
     win.loadURL(dataUrl).catch(() => undefined);
     freezeOverlayWindows.push(win);
   }
@@ -855,6 +1036,7 @@ function registerIpcHandlers() {
   ipcMain.handle('jarvis:write-clipboard', (_e, text) => handleBridgeAction('writeClipboard', { text }));
   ipcMain.handle('jarvis:set-screen-freeze', (_e, params) => handleBridgeAction('setScreenFreeze', params));
   ipcMain.handle('jarvis:get-screen-freeze-status', () => handleBridgeAction('getScreenFreezeStatus'));
+  ipcMain.handle('jarvis:get-system-stats', () => handleBridgeAction('getSystemStats'));
   ipcMain.handle('jarvis:emergency-stop', (_e, reason) => handleBridgeAction('emergencyStop', { reason }));
 
   // --- Floating Neural AI Orb IPC Channels ---
@@ -925,11 +1107,23 @@ function registerIpcHandlers() {
     return { ok: true };
   });
 
+  ipcMain.handle('jarvis:orb-set-ignore-mouse', (_e, ignore) => {
+    if (orbWindow && !orbWindow.isDestroyed()) {
+      orbWindow.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
+    }
+    return { ok: true };
+  });
+
   ipcMain.handle('jarvis:orb-command', async (_e, args) => {
     const command = typeof args?.command === 'string' ? args.command : '';
     const payload = args?.payload && typeof args.payload === 'object' ? args.payload : {};
     if (!command) return { ok: false };
     closeOrbMenuWindow();
+    if (command === 'quit-assistant') {
+      isQuitting = true;
+      app.quit();
+      return { ok: true };
+    }
     focusMainWindowForCommand(command);
     try {
       const res = await fetch(`${SERVER_URL}/api/orb/command`, {
@@ -970,10 +1164,12 @@ app.whenReady().then(async () => {
   loadLocalOrbSettings();
 
   const appRootDir = app.isPackaged ? app.getAppPath() : path.resolve(__dirname, '..');
+  const dataDir = app.isPackaged ? app.getPath('userData') : appRootDir;
   try {
     const launched = await ensureBackendServerRunning({
       serverUrl: SERVER_URL,
       appRootDir,
+      dataDir,
     });
     embeddedServerChild = launched.child;
   } catch (err) {
@@ -1007,8 +1203,10 @@ app.whenReady().then(async () => {
 
   await startLocalHttpBridge();
   registerIpcHandlers();
+  startBridgeHeartbeat();
   createWindow();
   createOrbWindow();
+  createSystemTray();
   void startOrbSseSubscription();
 
   const handleDisplayGeometryChange = () => {
@@ -1057,6 +1255,14 @@ app.whenReady().then(async () => {
 
 app.on('will-quit', () => {
   isQuitting = true;
+  if (bridgeHeartbeatTimer) {
+    clearInterval(bridgeHeartbeatTimer);
+    bridgeHeartbeatTimer = null;
+  }
+  if (tray && !tray.isDestroyed()) {
+    tray.destroy();
+    tray = null;
+  }
   clearScreenFreezeOverlay('App quitting');
   orbStreamAbort?.abort();
   globalShortcut.unregisterAll();
@@ -1067,5 +1273,7 @@ app.on('will-quit', () => {
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
+  if (process.platform !== 'darwin' && (isQuitting || !tray || tray.isDestroyed())) {
+    app.quit();
+  }
 });

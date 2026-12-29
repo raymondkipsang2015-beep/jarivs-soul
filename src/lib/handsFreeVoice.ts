@@ -175,9 +175,12 @@ export interface StandbyListenerHandle {
   stop: () => void;
 }
 
+const BACKOFF_STEPS_MS = [350, 800, 1800, 3500];
+
 export function startStandbySpeechListener(options: {
   onTranscript: (text: string, isFinal: boolean) => void;
   onError?: (errorCode: string) => void;
+  onStatus?: (status: 'armed' | 'paused' | 'error' | 'stopped', detail?: string) => void;
 }): StandbyListenerHandle | null {
   const Ctor = getSpeechRecognitionCtor();
   if (!Ctor) return null;
@@ -185,9 +188,13 @@ export function startStandbySpeechListener(options: {
   let active = true;
   let restartTimer: number | null = null;
   let recognition: SpeechRecognitionLike | null = null;
+  let failureCount = 0;
 
-  const scheduleRestart = (delayMs = 350) => {
+  const scheduleRestart = (immediate = false) => {
     if (!active || restartTimer !== null) return;
+    const delayMs = immediate
+      ? 350
+      : BACKOFF_STEPS_MS[Math.min(failureCount, BACKOFF_STEPS_MS.length - 1)];
     restartTimer = window.setTimeout(() => {
       restartTimer = null;
       if (active) startOnce();
@@ -197,12 +204,18 @@ export function startStandbySpeechListener(options: {
   const startOnce = () => {
     if (!active) return;
     try {
-      recognition = new Ctor();
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      recognition.lang = 'en-US';
+      const rec = new Ctor() as SpeechRecognitionLike & { onstart?: (() => void) | null };
+      recognition = rec;
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang = 'en-US';
 
-      recognition.onresult = (event) => {
+      rec.onstart = () => {
+        failureCount = 0;
+        if (active) options.onStatus?.('armed');
+      };
+
+      rec.onresult = (event) => {
         if (!active) return;
         for (let i = event.resultIndex; i < event.results.length; i++) {
           const result = event.results[i];
@@ -213,26 +226,31 @@ export function startStandbySpeechListener(options: {
         }
       };
 
-      recognition.onerror = (event) => {
+      rec.onerror = (event) => {
         const code = event?.error || 'unknown';
         if (code === 'not-allowed' || code === 'service-not-allowed') {
           active = false;
+          options.onStatus?.('error', code);
           options.onError?.(code);
           return;
         }
         if (code !== 'no-speech' && code !== 'aborted') {
+          failureCount += 1;
+          options.onStatus?.('paused', code);
           options.onError?.(code);
         }
       };
 
-      recognition.onend = () => {
+      rec.onend = () => {
         recognition = null;
-        if (active) scheduleRestart(400);
+        if (active) scheduleRestart(failureCount === 0);
       };
 
-      recognition.start();
-    } catch {
-      scheduleRestart(900);
+      rec.start();
+    } catch (err) {
+      failureCount += 1;
+      options.onStatus?.('paused', err instanceof Error ? err.message : 'audio_restart');
+      scheduleRestart(false);
     }
   };
 
@@ -241,6 +259,7 @@ export function startStandbySpeechListener(options: {
   return {
     stop: () => {
       active = false;
+      options.onStatus?.('stopped');
       if (restartTimer !== null) {
         window.clearTimeout(restartTimer);
         restartTimer = null;

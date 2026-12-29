@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Camera,
   Ear,
   Eye,
   MessageSquare,
   Mic,
+  Power,
   Settings,
   Square,
   Volume2,
@@ -287,6 +289,24 @@ export const OrbCompactMenuWindow: React.FC<OrbCompactMenuWindowProps> = ({
             <span>
               {settings.warningSoundEnabled ? 'Mute Warning Sounds' : 'Unmute Warning Sounds'}
             </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => dispatchCommand('toggle-camera')}
+            className="w-full flex items-center gap-2.5 px-2.5 py-1.5 text-xs text-slate-200 hover:text-white hover:bg-white/10 rounded-lg transition-colors cursor-pointer"
+          >
+            <Camera className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            <span>Toggle Camera Vision</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => dispatchCommand('quit-assistant')}
+            className="w-full flex items-center gap-2.5 px-2.5 py-1.5 text-xs text-rose-300 hover:text-rose-100 hover:bg-rose-500/20 rounded-lg transition-colors cursor-pointer"
+          >
+            <Power className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            <span>Quit Assistant</span>
           </button>
         </div>
       </div>

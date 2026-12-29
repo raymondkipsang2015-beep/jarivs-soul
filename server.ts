@@ -19,12 +19,14 @@ import {
   Type,
 } from '@google/genai';
 import {
+  executeActiveSkillBySlug,
   executeApprovedPipeline,
   executeSkillCodeInSandbox,
   getActiveSkillConfigByName,
   getActiveSkillFiles,
   getPipelineDirs,
   getPipelineRun,
+  listActiveSkills,
   listPipelineRuns,
   rejectSkillPlan,
   resolveInside,
@@ -132,6 +134,7 @@ import {
   ModularToolCategory,
 } from './server/desktop/modularToolHub';
 import { executeFastVoiceCommand } from './server/desktop/voiceControlExecutor';
+import { discoverPcFeatures } from './server/desktop/pcDiscovery';
 import {
   apiNotFoundHandler,
   jsonSyntaxErrorHandler,
@@ -152,6 +155,14 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const APP_ROOT_DIR = process.env.JARVIS_APP_ROOT
+  ? path.resolve(process.env.JARVIS_APP_ROOT)
+  : path.basename(__dirname) === 'dist-server'
+    ? path.resolve(__dirname, '..')
+    : __dirname;
+const SKILLS_DATA_ROOT = process.env.JARVIS_DATA_DIR
+  ? path.resolve(process.env.JARVIS_DATA_DIR)
+  : APP_ROOT_DIR;
 
 process.on('unhandledRejection', (reason) => {
   console.error('Handled unhandledRejection in server:', reason);
@@ -836,13 +847,36 @@ interface SandboxResult {
   durationMs: number;
 }
 
+function mergeWithActiveDiskSkills(clientSkills?: SkillPayloadItem[]): SkillPayloadItem[] {
+  const incoming = Array.isArray(clientSkills) ? clientSkills : [];
+  const disabledNames = new Set(
+    incoming.filter((s) => s.enabled === false).map((s) => s.name.trim().toLowerCase()),
+  );
+  const existingNames = new Set(incoming.map((s) => s.name.trim().toLowerCase()));
+  const merged: SkillPayloadItem[] = [...incoming];
+  for (const diskSkill of listActiveSkills(SKILLS_DATA_ROOT)) {
+    const key = diskSkill.name.trim().toLowerCase();
+    if (existingNames.has(key) || disabledNames.has(key)) continue;
+    merged.push({
+      name: diskSkill.name,
+      description: diskSkill.description,
+      instruction: diskSkill.instruction,
+      kind: 'executable',
+      code: diskSkill.code,
+      parametersJson: diskSkill.parametersJson,
+      enabled: true,
+    });
+  }
+  return merged;
+}
+
 async function executeSandboxedTool(
   code: string,
   args: Record<string, unknown>,
   skillName?: string,
 ): Promise<SandboxResult & { sandboxFilesAfter?: string[] }> {
-  const activeCfg = skillName ? getActiveSkillConfigByName(__dirname, skillName) : null;
-  const { workspaceRoot } = getPipelineDirs(__dirname);
+  const activeCfg = skillName ? getActiveSkillConfigByName(SKILLS_DATA_ROOT, skillName) : null;
+  const { workspaceRoot } = getPipelineDirs(SKILLS_DATA_ROOT);
   const workspaceDir = activeCfg
     ? resolveInside(workspaceRoot, activeCfg.slug)
     : resolveInside(workspaceRoot, '_scratch');
@@ -1121,7 +1155,7 @@ function buildSystemInstruction(ctx?: SoulContextPayload): string {
       ? ctx.memories.map((m) => `- [${m.category}] ${m.fact}`).join('\n')
       : '- No long-term memories stored yet.';
 
-  const activeSkills = (ctx?.skills || []).filter((s) => s.enabled);
+  const activeSkills = mergeWithActiveDiskSkills(ctx?.skills).filter((s) => s.enabled);
   const skillLines =
     activeSkills.length > 0
       ? activeSkills
@@ -1324,7 +1358,7 @@ async function startServer() {
       const dynamicSkillMap = new Map<string, SkillPayloadItem>();
       const dynamicDeclarations: FunctionDeclaration[] = [];
 
-      for (const s of soulContext?.skills || []) {
+      for (const s of mergeWithActiveDiskSkills(soulContext?.skills)) {
         if (!s.enabled || s.kind !== 'executable' || !s.code) continue;
         const toolName = `skill_${s.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 42)}_${dynamicDeclarations.length}`;
         let parsedParams: FunctionDeclaration['parameters'] = {
@@ -2154,6 +2188,7 @@ async function startServer() {
               const result = await executeFastVoiceCommand(String(args.command || ''), {
                 ai,
                 approved: false,
+                skillsRootDir: SKILLS_DATA_ROOT,
               });
               executionSteps.push({
                 step: stepIndex,
@@ -2179,7 +2214,7 @@ async function startServer() {
             if (callName === 'auto_forge_skill') {
               const goal = String(args.goal || '').trim();
               if (goal) {
-                const run = await startSkillPipeline(ai, __dirname, {
+                const run = await startSkillPipeline(ai, SKILLS_DATA_ROOT, {
                   goal,
                   existingSkills: soulContext?.skills,
                   memories: soulContext?.memories,
@@ -2648,7 +2683,7 @@ async function startServer() {
       if (typeof goal !== 'string' || !goal.trim()) {
         return res.status(400).json({ error: 'Skill goal is required.' });
       }
-      const run = await startSkillPipeline(ai, __dirname, {
+      const run = await startSkillPipeline(ai, SKILLS_DATA_ROOT, {
         goal: goal.trim(),
         existingSkills: soulContext?.skills,
         memories: soulContext?.memories,
@@ -2688,7 +2723,7 @@ async function startServer() {
         ideaRes.text || 'Build a workspace file organizer that categorizes files, resolves duplicates, and outputs a summary report'
       ).trim();
 
-      const run = await startSkillPipeline(ai, __dirname, {
+      const run = await startSkillPipeline(ai, SKILLS_DATA_ROOT, {
         goal: inventedGoal,
         existingSkills: soulContext?.skills,
         memories: soulContext?.memories,
@@ -2716,7 +2751,7 @@ async function startServer() {
         return res.status(404).json({ error: 'Pipeline run or plan not found.' });
       }
       if (rejectedDependencies && rejectedDependencies.length > 0) {
-        const revised = await executeApprovedPipeline(ai, __dirname, req.params.runId, {
+        const revised = await executeApprovedPipeline(ai, SKILLS_DATA_ROOT, req.params.runId, {
           approvedDependencies,
           rejectedDependencies,
           restrictedPermissions,
@@ -2725,7 +2760,7 @@ async function startServer() {
       }
       existing.status = 'running';
       existing.currentStage = 6;
-      void executeApprovedPipeline(ai, __dirname, req.params.runId, {
+      void executeApprovedPipeline(ai, SKILLS_DATA_ROOT, req.params.runId, {
         approvedDependencies,
         rejectedDependencies,
         restrictedPermissions,
@@ -2749,7 +2784,7 @@ async function startServer() {
         rejectedDependencies?: string[];
         restrictedPermissions?: SkillPermissionKey[];
       };
-      const run = await reviseSkillPlan(ai, __dirname, req.params.runId, {
+      const run = await reviseSkillPlan(ai, SKILLS_DATA_ROOT, req.params.runId, {
         modificationNotes,
         rejectedDependencies,
         restrictedPermissions,
@@ -2772,9 +2807,29 @@ async function startServer() {
     }
   });
 
+  app.get('/api/skills/active', (_req, res) => {
+    const skills = listActiveSkills(SKILLS_DATA_ROOT).map(({ code: _code, ...meta }) => meta);
+    return res.json({ skills, count: skills.length });
+  });
+
+  app.post('/api/skills/active/:slug/execute', async (req, res) => {
+    try {
+      const { args } = (req.body || {}) as { args?: Record<string, unknown> };
+      const safeArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+      const exec = await executeActiveSkillBySlug(SKILLS_DATA_ROOT, req.params.slug, safeArgs);
+      if (!exec.found) {
+        return res.status(404).json(exec);
+      }
+      return res.json(exec);
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err instanceof Error ? err.message : 'Active skill execution failed.');
+      return res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
   app.get('/api/skills/files/:slug', (req, res) => {
     try {
-      const files = getActiveSkillFiles(__dirname, req.params.slug);
+      const files = getActiveSkillFiles(SKILLS_DATA_ROOT, req.params.slug);
       if (!files) return res.status(404).json({ error: 'Active skill directory not found.' });
       return res.json({ files });
     } catch (err) {
@@ -3414,6 +3469,17 @@ async function startServer() {
     return res.status(result.ok ? 200 : 400).json(result);
   });
 
+  app.get('/api/desktop/discover', async (_req, res) => {
+    try {
+      const report = await discoverPcFeatures(SKILLS_DATA_ROOT);
+      return res.json(report);
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to discover PC features.',
+      });
+    }
+  });
+
   app.post('/api/desktop/voice-command', async (req, res) => {
     const body = (req.body || {}) as { command?: string; approved?: boolean };
     if (!body.command || !String(body.command).trim()) {
@@ -3422,11 +3488,12 @@ async function startServer() {
     const result = await executeFastVoiceCommand(String(body.command), {
       ai,
       approved: body.approved === true,
+      skillsRootDir: SKILLS_DATA_ROOT,
     });
     if (result.requiresApproval) {
       return res.status(403).json(result);
     }
-    return res.status(result.matched ? 200 : 200).json(result);
+    return res.status(200).json(result);
   });
 
   // --- Proactive Awareness, Live PC Telemetry & Morning Briefings ---
@@ -3812,7 +3879,7 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
+    const distPath = path.resolve(APP_ROOT_DIR, 'dist');
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
       app.get('*', (_req, res) => {
@@ -4079,7 +4146,7 @@ async function startServer() {
           const liveSkillMap = new Map<string, SkillPayloadItem>();
           const liveDynamicDecls: FunctionDeclaration[] = [];
 
-          for (const s of msg.soulContext?.skills || []) {
+          for (const s of mergeWithActiveDiskSkills(msg.soulContext?.skills)) {
             if (!s.enabled || s.kind !== 'executable' || !s.code) continue;
             const toolName = `skill_${s.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 42)}_${liveDynamicDecls.length}`;
             let parsedParams: FunctionDeclaration['parameters'] = {
@@ -4201,7 +4268,7 @@ async function startServer() {
                     const goal = String(callArgs.goal || '').trim();
                     if (goal) {
                       try {
-                        const run = await startSkillPipeline(ai, __dirname, {
+                        const run = await startSkillPipeline(ai, SKILLS_DATA_ROOT, {
                           goal,
                           existingSkills: msg.soulContext?.skills,
                           memories: msg.soulContext?.memories,
@@ -4787,6 +4854,7 @@ async function startServer() {
                     const result = await executeFastVoiceCommand(String(callArgs.command || ''), {
                       ai,
                       approved: false,
+                      skillsRootDir: SKILLS_DATA_ROOT,
                     });
                     liveSession?.sendToolResponse({
                       functionResponses: [

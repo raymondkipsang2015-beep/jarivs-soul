@@ -1,0 +1,17 @@
+[
+  {
+    "label": "Basic numeric test",
+    "inputJson": "{\"csv\": \"id,val\\n1,10\\n2,20\"}",
+    "expectedContains": "{\"rowCount\":2,\"columns\":[\"id\",\"val\"],\"stats\":{\"id\":{\"min\":1,\"max\":2,\"avg\":1.5},\"val\":{\"min\":10,\"max\":20,\"avg\":15}}}"
+  },
+  {
+    "label": "Mixed data test",
+    "inputJson": "{\"csv\": \"name,age\\nAlice,30\\nBob,40\"}",
+    "expectedContains": "\"age\":{\"min\":30,\"max\":40,\"avg\":35}"
+  },
+  {
+    "label": "Empty input test",
+    "inputJson": "{\"csv\": \"\"}",
+    "expectedContains": "{\"rowCount\":0,\"columns\":[],\"stats\":{}}"
+  }
+]

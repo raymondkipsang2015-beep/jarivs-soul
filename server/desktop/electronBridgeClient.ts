@@ -45,6 +45,9 @@ export function registerElectronBridge(cfg: {
   emergencyStopHotkey?: string;
 }): void {
   const parsed = new URL(cfg.bridgeUrl);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Electron bridge registration must use HTTP or HTTPS.');
+  }
   if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') {
     throw new Error('Electron bridge registration must target localhost only.');
   }

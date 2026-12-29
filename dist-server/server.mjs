@@ -3,7 +3,7 @@ import "dotenv/config";
 import express from "express";
 import http from "http";
 import path9 from "path";
-import fs9 from "fs";
+import fs10 from "fs";
 import { fileURLToPath as fileURLToPath2 } from "url";
 import { WebSocketServer, WebSocket } from "ws";
 import {
@@ -1239,13 +1239,28 @@ var STAGE_TITLES = [
 ];
 var NPM_PKG_REGEX = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 var runsStore = /* @__PURE__ */ new Map();
-async function generateWithRetry(ai2, req, _maxAttempts = 4, perAttemptTimeoutMs = 25e3) {
-  return generateUnifiedContent(ai2, {
-    model: typeof req.model === "string" ? req.model : "gemini-4-hydrogen",
-    contents: req.contents,
-    config: req.config,
-    timeoutMs: perAttemptTimeoutMs
-  });
+async function generateWithRetry(ai2, req, maxAttempts = 3, perAttemptTimeoutMs = 45e3) {
+  let lastErr;
+  const attempts = Math.max(1, Math.min(4, maxAttempts));
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      return await generateUnifiedContent(ai2, {
+        model: typeof req.model === "string" ? req.model : "gemini-4-hydrogen",
+        contents: req.contents,
+        config: req.config,
+        timeoutMs: perAttemptTimeoutMs
+      });
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const retryable = /timeout|timed out|503|429|unavailable|overloaded|econnreset|fetch failed/i.test(msg);
+      if (!retryable || i >= attempts) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 900 * i));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("Skill Forge AI generation failed.");
 }
 function getPipelineDirs(rootDir) {
   return {
@@ -1294,16 +1309,24 @@ function updateStage(run, stageNum, status, summary, details) {
   }
 }
 function readPackageJsonDeps(rootDir) {
-  try {
-    const raw = fs2.readFileSync(path2.resolve(rootDir, "package.json"), "utf8");
-    const pkg = JSON.parse(raw);
-    return {
-      ...pkg.dependencies || {},
-      ...pkg.devDependencies || {}
-    };
-  } catch {
-    return {};
+  const candidates = [
+    path2.resolve(rootDir, "package.json"),
+    process.env.JARVIS_APP_ROOT ? path2.resolve(process.env.JARVIS_APP_ROOT, "package.json") : "",
+    path2.resolve(process.cwd(), "package.json")
+  ].filter(Boolean);
+  for (const pkgPath of candidates) {
+    try {
+      if (!fs2.existsSync(pkgPath)) continue;
+      const raw = fs2.readFileSync(pkgPath, "utf8");
+      const pkg = JSON.parse(raw);
+      return {
+        ...pkg.dependencies || {},
+        ...pkg.devDependencies || {}
+      };
+    } catch {
+    }
   }
+  return {};
 }
 function listDirectoriesSafe(dirPath) {
   try {
@@ -1616,7 +1639,7 @@ function runStaticSecurityInspection(artifacts, plan) {
     plan.dependencies.filter((d) => d.status === "already_installed" || d.status === "installed" || d.status === "approved").map((d) => d.name)
   );
   const hasFsPerm = plan.permissions.some((p) => p.key === "sandbox_fs" && p.granted);
-  const sanitized = code.replace(/^\s*export\s+default\s+/gm, "").replace(/^\s*export\s+(?=function\s+run\b)/gm, "");
+  const sanitized = code.replace(/^\s*export\s+default\s+/gm, "").replace(/^\s*export\s+(?=async\s+function\s+run\b|function\s+run\b)/gm, "");
   try {
     new vm.Script(`"use strict";
 ${sanitized}`);
@@ -1736,6 +1759,65 @@ function getActiveSkillFiles(rootDir, slug) {
     }
   }
   return out;
+}
+function listActiveSkills(rootDir) {
+  const { activeRoot } = getPipelineDirs(rootDir);
+  const dirs = listDirectoriesSafe(activeRoot);
+  const skills = [];
+  for (const dirName of dirs) {
+    try {
+      const bundleDir = resolveInside(activeRoot, dirName);
+      const check = verifyRegistryBundle(bundleDir);
+      if (!check.ok) continue;
+      const cfg = JSON.parse(fs2.readFileSync(path2.join(bundleDir, "skill.config.json"), "utf8"));
+      const code = fs2.readFileSync(path2.join(bundleDir, "index.mjs"), "utf8");
+      if (!cfg.name || !cfg.slug || !code.trim()) continue;
+      skills.push({
+        name: String(cfg.name).slice(0, 80),
+        slug: slugify(cfg.slug),
+        version: String(cfg.version || "1.0.0"),
+        description: String(cfg.description || cfg.name).slice(0, 300),
+        instruction: String(cfg.instruction || `Invoke ${cfg.name} when appropriate.`).slice(0, 2e3),
+        kind: "executable",
+        code: code.slice(0, 8e3),
+        parametersJson: String(cfg.parametersJson || '{"type":"OBJECT","properties":{}}').slice(0, 3e3),
+        approvedDependencies: Array.isArray(cfg.approvedDependencies) ? cfg.approvedDependencies : [],
+        grantedPermissions: Array.isArray(cfg.grantedPermissions) && cfg.grantedPermissions.length > 0 ? cfg.grantedPermissions : ["pure_compute"],
+        activeDir: `skills-active/${dirName}`,
+        enabled: true
+      });
+    } catch {
+    }
+  }
+  return skills.sort((a, b) => a.name.localeCompare(b.name));
+}
+async function executeActiveSkillBySlug(rootDir, slugOrName, args = {}, timeoutMs = 1500) {
+  const needle = slugOrName.trim().toLowerCase();
+  const needleSlug = slugify(slugOrName);
+  const match = listActiveSkills(rootDir).find(
+    (s) => s.slug === needleSlug || s.name.toLowerCase() === needle
+  );
+  if (!match) {
+    return {
+      ok: false,
+      found: false,
+      error: `Active skill "${slugOrName}" was not found in skills-active/.`,
+      durationMs: 0
+    };
+  }
+  const { workspaceRoot } = getPipelineDirs(rootDir);
+  const workspaceDir = resolveInside(workspaceRoot, match.slug);
+  const execRes = await executeSkillCodeInSandbox(match.code, args, {
+    approvedDependencies: match.approvedDependencies,
+    grantedPermissions: match.grantedPermissions,
+    workspaceDir,
+    timeoutMs
+  });
+  return {
+    ...execRes,
+    found: true,
+    skill: { name: match.name, slug: match.slug, version: match.version }
+  };
 }
 function getActiveSkillConfigByName(rootDir, skillName) {
   const { activeRoot } = getPipelineDirs(rootDir);
@@ -2927,6 +3009,9 @@ var registeredBridge = null;
 var latestBrowserVisionFrame = null;
 function registerElectronBridge(cfg) {
   const parsed = new URL(cfg.bridgeUrl);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Electron bridge registration must use HTTP or HTTPS.");
+  }
   if (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") {
     throw new Error("Electron bridge registration must target localhost only.");
   }
@@ -9507,12 +9592,167 @@ function executeFolderOrganization(folderPath, options) {
   };
 }
 
+// server/desktop/pcDiscovery.ts
+import { execFile as execFile4 } from "node:child_process";
+import fs9 from "node:fs";
+import os4 from "node:os";
+import { promisify as promisify4 } from "node:util";
+var execFileAsync4 = promisify4(execFile4);
+var SAFE_DEV_PROBES = [
+  { name: "Node.js", bin: "node", args: ["-v"] },
+  { name: "npm", bin: "npm", args: ["-v"] },
+  { name: "Git", bin: "git", args: ["--version"] },
+  { name: "Python", bin: "python3", args: ["--version"] },
+  { name: "VS Code", bin: "code", args: ["--version"] }
+];
+async function probeDevTool(spec) {
+  try {
+    const { stdout } = await execFileAsync4(spec.bin, spec.args, {
+      timeout: 1800,
+      windowsHide: true
+    });
+    const firstLine = String(stdout || "").trim().split(/\r?\n/)[0]?.slice(0, 60);
+    return { name: spec.name, available: true, version: firstLine || void 0 };
+  } catch {
+    return { name: spec.name, available: false };
+  }
+}
+function getLocalStorageInfo() {
+  const drives = [];
+  const rootPath = process.platform === "win32" ? "C:\\" : "/";
+  try {
+    const stat = fs9.statfsSync(rootPath);
+    const total = stat.blocks * stat.bsize / 1024 ** 3;
+    const free = stat.bavail * stat.bsize / 1024 ** 3;
+    drives.push({
+      mount: rootPath,
+      totalGb: Math.round(total * 10) / 10,
+      freeGb: Math.round(free * 10) / 10
+    });
+  } catch {
+  }
+  return drives;
+}
+async function discoverPcFeatures(skillsRootDir) {
+  const t0 = Date.now();
+  const cpus = os4.cpus();
+  const totalRamGb = Math.round(os4.totalmem() / 1024 ** 3 * 100) / 100;
+  const freeRamGb = Math.round(os4.freemem() / 1024 ** 3 * 100) / 100;
+  const netIfs = [];
+  const rawNets = os4.networkInterfaces();
+  for (const [name, list] of Object.entries(rawNets)) {
+    for (const entry of list || []) {
+      if (entry.internal) continue;
+      netIfs.push({ name, address: entry.address, family: entry.family });
+    }
+  }
+  const devTools = await Promise.all(SAFE_DEV_PROBES.map((spec) => probeDevTool(spec)));
+  const storageDrives = getLocalStorageInfo();
+  const activeSkills = listActiveSkills(skillsRootDir);
+  const connected = isElectronBridgeConnected();
+  let batteryPercent = null;
+  let batteryCharging = null;
+  let installedAppsCount = 0;
+  let installedAppsSample = [];
+  const devices = {
+    cameras: [],
+    audioDevices: [],
+    bluetoothDevices: [],
+    source: "unavailable_no_electron"
+  };
+  if (connected) {
+    const [statsRes, appsRes, pnpRes] = await Promise.allSettled([
+      electronBridgeClient.getSystemStats(),
+      electronBridgeClient.discoverInstalledApps(),
+      electronBridgeClient.runPowerShell(
+        "$out = @{ cameras = @(); audio = @(); bluetooth = @() }; try { $out.cameras = @(Get-PnpDevice -Class Camera,Image -Status OK -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FriendlyName | Select-Object -First 10) } catch {}; try { $out.audio = @(Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FriendlyName | Select-Object -First 16) } catch {}; try { $out.bluetooth = @(Get-PnpDevice -Class Bluetooth -Status OK -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FriendlyName | Select-Object -First 16) } catch {}; $out | ConvertTo-Json -Compress",
+        6e3
+      )
+    ]);
+    if (statsRes.status === "fulfilled" && statsRes.value) {
+      batteryPercent = statsRes.value.batteryPercent ?? null;
+      batteryCharging = statsRes.value.batteryCharging ?? null;
+      if (typeof statsRes.value.diskTotalGb === "number" && typeof statsRes.value.diskFreeGb === "number") {
+        storageDrives.splice(0, storageDrives.length, {
+          mount: "C:\\",
+          totalGb: statsRes.value.diskTotalGb,
+          freeGb: statsRes.value.diskFreeGb
+        });
+      }
+    }
+    if (appsRes.status === "fulfilled" && Array.isArray(appsRes.value)) {
+      installedAppsCount = appsRes.value.length;
+      installedAppsSample = appsRes.value.slice(0, 20).map((a) => ({
+        name: a.name,
+        source: a.source
+      }));
+    }
+    if (pnpRes.status === "fulfilled" && pnpRes.value.ok && pnpRes.value.stdout) {
+      try {
+        const parsed = JSON.parse(pnpRes.value.stdout);
+        const toArr = (v) => Array.isArray(v) ? v.map(String).filter(Boolean) : typeof v === "string" && v ? [v] : [];
+        devices.cameras = toArr(parsed.cameras);
+        devices.audioDevices = toArr(parsed.audio);
+        devices.bluetoothDevices = toArr(parsed.bluetooth);
+        devices.source = "windows_pnp";
+      } catch {
+      }
+    }
+  }
+  const availTools = devTools.filter((d) => d.available).map((d) => d.name);
+  const summaryParts = [
+    `${cpus[0]?.model || "CPU"} (${cpus.length} cores), ${freeRamGb} GB free of ${totalRamGb} GB RAM`,
+    `${availTools.length} dev tool${availTools.length === 1 ? "" : "s"} (${availTools.join(", ") || "none"})`,
+    `${activeSkills.length} active forged skill${activeSkills.length === 1 ? "" : "s"}`
+  ];
+  if (connected) {
+    summaryParts.push(
+      `${installedAppsCount} installed apps, ${devices.cameras.length} camera(s), ${devices.audioDevices.length} audio device(s), ${devices.bluetoothDevices.length} Bluetooth device(s)`
+    );
+  } else {
+    summaryParts.push("Connect the Windows desktop app to enumerate installed apps, cameras, audio, and Bluetooth devices.");
+  }
+  return {
+    ok: true,
+    generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    durationMs: Date.now() - t0,
+    platform: process.platform,
+    electronConnected: connected,
+    hardware: {
+      cpuModel: cpus[0]?.model || "Unknown CPU",
+      cpuCores: cpus.length,
+      totalRamGb,
+      freeRamGb,
+      hostname: os4.hostname(),
+      osRelease: os4.release(),
+      batteryPercent,
+      batteryCharging
+    },
+    storageDrives,
+    networkInterfaces: netIfs,
+    devTools,
+    devices,
+    installedAppsCount,
+    installedAppsSample,
+    activeSkillsCount: activeSkills.length,
+    activeSkillNames: activeSkills.map((s) => s.name),
+    summary: summaryParts.join("; ") + "."
+  };
+}
+
 // server/desktop/modularToolHub.ts
 var TOOL_SPECS = [
   {
     id: "system.diagnose_performance",
     category: "system",
     description: "Identify RAM/CPU pressure and top resource-consuming processes.",
+    riskLevel: "safe",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "system.discover_pc_features",
+    category: "system",
+    description: "Discover hardware, storage, network, dev tools, active Skill Forge skills, and Windows devices/apps.",
     riskLevel: "safe",
     requiresWindowsElectron: false
   },
@@ -9631,6 +9871,11 @@ async function executeModularTool(toolId, args = {}, options) {
         typeof args.limit === "number" ? args.limit : 8
       );
       return { ok: data.ok, toolId, durationMs: Date.now() - t0, data };
+    }
+    case "system.discover_pc_features": {
+      const rootDir = typeof args.skillsRootDir === "string" ? args.skillsRootDir : process.cwd();
+      const data = await discoverPcFeatures(rootDir);
+      return { ok: true, toolId, durationMs: Date.now() - t0, data };
     }
     case "network.diagnostics": {
       const data = await runNetworkDiagnostics(
@@ -9776,6 +10021,14 @@ function buildAutonomousPlan(goal) {
       { phase: "OBSERVE", action: "Confirm moved counts and manifest file creation." },
       { phase: "VERIFY", action: "Report organized categories honestly." }
     );
+  } else if (/\b(discover|installed apps|webcam|microphone|bluetooth|hardware|battery|devices|what can you access)\b/.test(low)) {
+    intent = "pc_discovery";
+    recommendedTools.push("system.discover_pc_features");
+    steps.push(
+      { phase: "PLAN", action: "Inspect host OS, CPU/RAM, storage, network, dev tools, active skills, and Windows PnP devices." },
+      { phase: "EXECUTE", action: "Run PC capability discovery.", toolId: "system.discover_pc_features" },
+      { phase: "VERIFY", action: "Report discovered capabilities and honestly note any platform limits." }
+    );
   } else if (/\b(performance|slow|lag|cpu|ram|memory|culprit|heating|fan)\b/.test(low)) {
     intent = "performance_diagnosis";
     recommendedTools.push("system.diagnose_performance");
@@ -9839,7 +10092,7 @@ function buildAutonomousPlan(goal) {
 }
 
 // server/desktop/voiceControlExecutor.ts
-import os4 from "node:os";
+import os5 from "node:os";
 import path8 from "node:path";
 
 // shared/fastVoiceIntent.ts
@@ -9899,6 +10152,18 @@ function parseFastVoiceIntent(rawUtterance) {
   }
   if (/\b(take a screenshot|capture my screen|screenshot|look at my screen|what is on my screen)\b/.test(s)) {
     return { kind: "take_screenshot", raw: rawUtterance };
+  }
+  if (/\b(close|stop|turn off|disable|shut off|hide)\s+(?:the\s+|my\s+)?(camera|webcam)\b/.test(s)) {
+    return { kind: "close_camera", raw: rawUtterance };
+  }
+  if (/\b(look at what is happening|describe what you (?:can )?see|what do you see|analyze (?:the )?(?:camera|webcam|scene)|look through (?:my |the )?(?:camera|webcam))\b/.test(s)) {
+    return { kind: "describe_camera", raw: rawUtterance };
+  }
+  if (/\b(open|activate|start|enable|turn on|launch|show)\s+(?:the\s+|my\s+)?(camera|webcam)\b/.test(s)) {
+    return { kind: "open_camera", raw: rawUtterance };
+  }
+  if (/\b(discover|list|scan|check|what)\b.*\b(installed apps?|pc features?|hardware|audio devices?|bluetooth|devices?|capabilities|storage drives?|system info)\b/.test(s)) {
+    return { kind: "discover_pc_features", raw: rawUtterance };
   }
   if (/\b(lock my computer|lock my pc|lock windows|lock workstation)\b/.test(s)) {
     return { kind: "lock_pc", requiresApproval: true, raw: rawUtterance };
@@ -10178,7 +10443,7 @@ async function executeFastVoiceCommand(utterance, options) {
             durationMs: Date.now() - t0
           };
         }
-        const fullPath = path8.join(os4.homedir(), folderName);
+        const fullPath = path8.join(os5.homedir(), folderName);
         if (!connected) {
           return {
             matched: true,
@@ -10344,6 +10609,59 @@ async function executeFastVoiceCommand(utterance, options) {
           }
         };
       }
+      case "open_camera": {
+        return {
+          matched: true,
+          handled: true,
+          ok: true,
+          intent,
+          spokenReply: "Opening your camera. Please allow camera access if prompted.",
+          durationMs: Date.now() - t0,
+          data: {
+            clientAction: "open_camera",
+            requiresUserPermission: true
+          }
+        };
+      }
+      case "close_camera": {
+        return {
+          matched: true,
+          handled: true,
+          ok: true,
+          intent,
+          spokenReply: "Camera turned off.",
+          durationMs: Date.now() - t0,
+          data: {
+            clientAction: "close_camera"
+          }
+        };
+      }
+      case "describe_camera": {
+        return {
+          matched: true,
+          handled: true,
+          ok: true,
+          intent,
+          spokenReply: "Checking your live camera view now.",
+          durationMs: Date.now() - t0,
+          data: {
+            clientAction: "describe_camera",
+            requiresUserPermission: true
+          }
+        };
+      }
+      case "discover_pc_features": {
+        const report = await discoverPcFeatures(options?.skillsRootDir || process.cwd());
+        return {
+          matched: true,
+          handled: true,
+          ok: true,
+          intent,
+          spokenReply: report.summary,
+          durationMs: Date.now() - t0,
+          data: report
+        };
+      }
       case "lock_pc": {
         if (!connected) {
           return {
@@ -10477,6 +10795,8 @@ function describeApprovalForSpeech(summary) {
 // server.ts
 var __filename2 = fileURLToPath2(import.meta.url);
 var __dirname2 = path9.dirname(__filename2);
+var APP_ROOT_DIR = process.env.JARVIS_APP_ROOT ? path9.resolve(process.env.JARVIS_APP_ROOT) : path9.basename(__dirname2) === "dist-server" ? path9.resolve(__dirname2, "..") : __dirname2;
+var SKILLS_DATA_ROOT = process.env.JARVIS_DATA_DIR ? path9.resolve(process.env.JARVIS_DATA_DIR) : APP_ROOT_DIR;
 process.on("unhandledRejection", (reason) => {
   console.error("Handled unhandledRejection in server:", reason);
 });
@@ -11049,9 +11369,31 @@ var liveVoicePcCommandDecl = {
   ...voicePcCommandDecl,
   behavior: Behavior.NON_BLOCKING
 };
+function mergeWithActiveDiskSkills(clientSkills) {
+  const incoming = Array.isArray(clientSkills) ? clientSkills : [];
+  const disabledNames = new Set(
+    incoming.filter((s) => s.enabled === false).map((s) => s.name.trim().toLowerCase())
+  );
+  const existingNames = new Set(incoming.map((s) => s.name.trim().toLowerCase()));
+  const merged = [...incoming];
+  for (const diskSkill of listActiveSkills(SKILLS_DATA_ROOT)) {
+    const key = diskSkill.name.trim().toLowerCase();
+    if (existingNames.has(key) || disabledNames.has(key)) continue;
+    merged.push({
+      name: diskSkill.name,
+      description: diskSkill.description,
+      instruction: diskSkill.instruction,
+      kind: "executable",
+      code: diskSkill.code,
+      parametersJson: diskSkill.parametersJson,
+      enabled: true
+    });
+  }
+  return merged;
+}
 async function executeSandboxedTool(code, args, skillName) {
-  const activeCfg = skillName ? getActiveSkillConfigByName(__dirname2, skillName) : null;
-  const { workspaceRoot } = getPipelineDirs(__dirname2);
+  const activeCfg = skillName ? getActiveSkillConfigByName(SKILLS_DATA_ROOT, skillName) : null;
+  const { workspaceRoot } = getPipelineDirs(SKILLS_DATA_ROOT);
   const workspaceDir = activeCfg ? resolveInside(workspaceRoot, activeCfg.slug) : resolveInside(workspaceRoot, "_scratch");
   return executeSkillCodeInSandbox(code, args, {
     approvedDependencies: activeCfg?.approvedDependencies || [],
@@ -11266,7 +11608,7 @@ function buildSystemInstruction(ctx) {
   const autonomy = ctx?.autonomyLevel || "collaborative";
   const soulDoc = ctx?.soulMarkdown?.trim() || "Calm, anticipatory, direct, and composed with understated dry wit. Answer concisely and act with precision.";
   const memoryLines = ctx?.memories && ctx.memories.length > 0 ? ctx.memories.map((m) => `- [${m.category}] ${m.fact}`).join("\n") : "- No long-term memories stored yet.";
-  const activeSkills = (ctx?.skills || []).filter((s) => s.enabled);
+  const activeSkills = mergeWithActiveDiskSkills(ctx?.skills).filter((s) => s.enabled);
   const skillLines = activeSkills.length > 0 ? activeSkills.map(
     (s) => `- **${s.name}** (${s.kind === "executable" ? "Executable Tool" : "Directive"}): ${s.description}
   Directive: ${s.instruction}`
@@ -11409,7 +11751,7 @@ async function startServer() {
       contents.push({ role: "user", parts: currentParts });
       const dynamicSkillMap = /* @__PURE__ */ new Map();
       const dynamicDeclarations = [];
-      for (const s of soulContext?.skills || []) {
+      for (const s of mergeWithActiveDiskSkills(soulContext?.skills)) {
         if (!s.enabled || s.kind !== "executable" || !s.code) continue;
         const toolName = `skill_${s.name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 42)}_${dynamicDeclarations.length}`;
         let parsedParams = {
@@ -12159,7 +12501,8 @@ async function startServer() {
             if (callName === "voice_pc_command") {
               const result = await executeFastVoiceCommand(String(args.command || ""), {
                 ai,
-                approved: false
+                approved: false,
+                skillsRootDir: SKILLS_DATA_ROOT
               });
               executionSteps.push({
                 step: stepIndex,
@@ -12180,7 +12523,7 @@ async function startServer() {
             if (callName === "auto_forge_skill") {
               const goal = String(args.goal || "").trim();
               if (goal) {
-                const run = await startSkillPipeline(ai, __dirname2, {
+                const run = await startSkillPipeline(ai, SKILLS_DATA_ROOT, {
                   goal,
                   existingSkills: soulContext?.skills,
                   memories: soulContext?.memories,
@@ -12572,7 +12915,7 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
       if (typeof goal !== "string" || !goal.trim()) {
         return res.status(400).json({ error: "Skill goal is required." });
       }
-      const run = await startSkillPipeline(ai, __dirname2, {
+      const run = await startSkillPipeline(ai, SKILLS_DATA_ROOT, {
         goal: goal.trim(),
         existingSkills: soulContext?.skills,
         memories: soulContext?.memories,
@@ -12605,7 +12948,7 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
         ].join("\n")
       });
       const inventedGoal = (ideaRes.text || "Build a workspace file organizer that categorizes files, resolves duplicates, and outputs a summary report").trim();
-      const run = await startSkillPipeline(ai, __dirname2, {
+      const run = await startSkillPipeline(ai, SKILLS_DATA_ROOT, {
         goal: inventedGoal,
         existingSkills: soulContext?.skills,
         memories: soulContext?.memories,
@@ -12628,7 +12971,7 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
         return res.status(404).json({ error: "Pipeline run or plan not found." });
       }
       if (rejectedDependencies && rejectedDependencies.length > 0) {
-        const revised = await executeApprovedPipeline(ai, __dirname2, req.params.runId, {
+        const revised = await executeApprovedPipeline(ai, SKILLS_DATA_ROOT, req.params.runId, {
           approvedDependencies,
           rejectedDependencies,
           restrictedPermissions
@@ -12637,7 +12980,7 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
       }
       existing.status = "running";
       existing.currentStage = 6;
-      void executeApprovedPipeline(ai, __dirname2, req.params.runId, {
+      void executeApprovedPipeline(ai, SKILLS_DATA_ROOT, req.params.runId, {
         approvedDependencies,
         rejectedDependencies,
         restrictedPermissions
@@ -12656,7 +12999,7 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
         return res.status(503).json({ error: "No AI provider key is configured on the server." });
       }
       const { modificationNotes, rejectedDependencies, restrictedPermissions } = req.body || {};
-      const run = await reviseSkillPlan(ai, __dirname2, req.params.runId, {
+      const run = await reviseSkillPlan(ai, SKILLS_DATA_ROOT, req.params.runId, {
         modificationNotes,
         rejectedDependencies,
         restrictedPermissions
@@ -12677,9 +13020,27 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
       return res.status(500).json({ error: msg });
     }
   });
+  app.get("/api/skills/active", (_req, res) => {
+    const skills = listActiveSkills(SKILLS_DATA_ROOT).map(({ code: _code, ...meta }) => meta);
+    return res.json({ skills, count: skills.length });
+  });
+  app.post("/api/skills/active/:slug/execute", async (req, res) => {
+    try {
+      const { args } = req.body || {};
+      const safeArgs = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+      const exec = await executeActiveSkillBySlug(SKILLS_DATA_ROOT, req.params.slug, safeArgs);
+      if (!exec.found) {
+        return res.status(404).json(exec);
+      }
+      return res.json(exec);
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err instanceof Error ? err.message : "Active skill execution failed.");
+      return res.status(500).json({ ok: false, error: msg });
+    }
+  });
   app.get("/api/skills/files/:slug", (req, res) => {
     try {
-      const files = getActiveSkillFiles(__dirname2, req.params.slug);
+      const files = getActiveSkillFiles(SKILLS_DATA_ROOT, req.params.slug);
       if (!files) return res.status(404).json({ error: "Active skill directory not found." });
       return res.json({ files });
     } catch (err) {
@@ -13188,6 +13549,16 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
     const result = inspectPdfBasic(String(body.filePath));
     return res.status(result.ok ? 200 : 400).json(result);
   });
+  app.get("/api/desktop/discover", async (_req, res) => {
+    try {
+      const report = await discoverPcFeatures(SKILLS_DATA_ROOT);
+      return res.json(report);
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : "Unable to discover PC features."
+      });
+    }
+  });
   app.post("/api/desktop/voice-command", async (req, res) => {
     const body = req.body || {};
     if (!body.command || !String(body.command).trim()) {
@@ -13195,12 +13566,13 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
     }
     const result = await executeFastVoiceCommand(String(body.command), {
       ai,
-      approved: body.approved === true
+      approved: body.approved === true,
+      skillsRootDir: SKILLS_DATA_ROOT
     });
     if (result.requiresApproval) {
       return res.status(403).json(result);
     }
-    return res.status(result.matched ? 200 : 200).json(result);
+    return res.status(200).json(result);
   });
   app.get("/api/proactive/status", async (_req, res) => {
     try {
@@ -13519,8 +13891,8 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path9.resolve(__dirname2, "dist");
-    if (fs9.existsSync(distPath)) {
+    const distPath = path9.resolve(APP_ROOT_DIR, "dist");
+    if (fs10.existsSync(distPath)) {
       app.use(express.static(distPath));
       app.get("*", (_req, res) => {
         res.sendFile(path9.join(distPath, "index.html"));
@@ -13752,7 +14124,7 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
           const voiceName = msg.voiceName && allowedVoices.has(msg.voiceName) ? msg.voiceName : "Charon";
           const liveSkillMap = /* @__PURE__ */ new Map();
           const liveDynamicDecls = [];
-          for (const s of msg.soulContext?.skills || []) {
+          for (const s of mergeWithActiveDiskSkills(msg.soulContext?.skills)) {
             if (!s.enabled || s.kind !== "executable" || !s.code) continue;
             const toolName = `skill_${s.name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 42)}_${liveDynamicDecls.length}`;
             let parsedParams = {
@@ -13865,7 +14237,7 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
                     const goal = String(callArgs.goal || "").trim();
                     if (goal) {
                       try {
-                        const run = await startSkillPipeline(ai, __dirname2, {
+                        const run = await startSkillPipeline(ai, SKILLS_DATA_ROOT, {
                           goal,
                           existingSkills: msg.soulContext?.skills,
                           memories: msg.soulContext?.memories,
@@ -14416,7 +14788,8 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
                   if (callName === "voice_pc_command") {
                     const result = await executeFastVoiceCommand(String(callArgs.command || ""), {
                       ai,
-                      approved: false
+                      approved: false,
+                      skillsRootDir: SKILLS_DATA_ROOT
                     });
                     liveSession?.sendToolResponse({
                       functionResponses: [

@@ -17,6 +17,10 @@ export type FastVoiceIntentKind =
   | 'network_diagnostics'
   | 'cleanup_windows'
   | 'take_screenshot'
+  | 'open_camera'
+  | 'close_camera'
+  | 'describe_camera'
+  | 'discover_pc_features'
   | 'lock_pc';
 
 export interface ParsedFastVoiceIntent {
@@ -101,6 +105,18 @@ export function parseFastVoiceIntent(rawUtterance: string): ParsedFastVoiceInten
   }
   if (/\b(take a screenshot|capture my screen|screenshot|look at my screen|what is on my screen)\b/.test(s)) {
     return { kind: 'take_screenshot', raw: rawUtterance };
+  }
+  if (/\b(close|stop|turn off|disable|shut off|hide)\s+(?:the\s+|my\s+)?(camera|webcam)\b/.test(s)) {
+    return { kind: 'close_camera', raw: rawUtterance };
+  }
+  if (/\b(look at what is happening|describe what you (?:can )?see|what do you see|analyze (?:the )?(?:camera|webcam|scene)|look through (?:my |the )?(?:camera|webcam))\b/.test(s)) {
+    return { kind: 'describe_camera', raw: rawUtterance };
+  }
+  if (/\b(open|activate|start|enable|turn on|launch|show)\s+(?:the\s+|my\s+)?(camera|webcam)\b/.test(s)) {
+    return { kind: 'open_camera', raw: rawUtterance };
+  }
+  if (/\b(discover|list|scan|check|what)\b.*\b(installed apps?|pc features?|hardware|audio devices?|bluetooth|devices?|capabilities|storage drives?|system info)\b/.test(s)) {
+    return { kind: 'discover_pc_features', raw: rawUtterance };
   }
   if (/\b(lock my computer|lock my pc|lock windows|lock workstation)\b/.test(s)) {
     return { kind: 'lock_pc', requiresApproval: true, raw: rawUtterance };

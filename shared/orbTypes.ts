@@ -195,11 +195,13 @@ export type OrbMenuCommand =
   | 'open-chat'
   | 'activate-voice'
   | 'toggle-hands-free'
+  | 'toggle-camera'
   | 'stop-operation'
   | 'view-task'
   | 'open-settings'
   | 'toggle-mute'
-  | 'ack-error';
+  | 'ack-error'
+  | 'quit-assistant';
 
 export const ORB_QUALITY_PRESETS: Record<
   OrbQualityTier,

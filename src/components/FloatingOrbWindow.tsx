@@ -9,6 +9,7 @@ interface ElectronOrbBridge {
   moveBy?: (dx: number, dy: number) => Promise<unknown>;
   endDrag?: () => Promise<OrbSettings>;
   openMenu?: () => Promise<unknown>;
+  setIgnoreMouseEvents?: (ignore: boolean) => Promise<unknown>;
   sendCommand?: (command: string, payload?: Record<string, unknown>) => Promise<unknown>;
   ackError?: (errorId?: string) => Promise<unknown>;
   onState?: (cb: (state: OrbStateSnapshot) => void) => () => void;
@@ -43,10 +44,39 @@ const DEFAULT_STATE: OrbStateSnapshot = {
 export const FloatingOrbWindow: React.FC = () => {
   const [orbState, setOrbState] = useState<OrbStateSnapshot>(DEFAULT_STATE);
   const [settings, setSettings] = useState<OrbSettings>(DEFAULT_SETTINGS);
+  const [privacyStatus, setPrivacyStatus] = useState<{ micArmed: boolean; cameraActive: boolean }>({
+    micArmed: false,
+    cameraActive: false,
+  });
   const lastErrorSeqRef = useRef<number>(0);
 
   useEffect(() => {
+    const readPrivacy = () => {
+      try {
+        const raw = localStorage.getItem('jarvis_privacy_status');
+        if (raw) {
+          const parsed = JSON.parse(raw) as { micArmed?: boolean; cameraActive?: boolean };
+          setPrivacyStatus({
+            micArmed: Boolean(parsed.micArmed),
+            cameraActive: Boolean(parsed.cameraActive),
+          });
+        }
+      } catch {
+        // ignore storage errors
+      }
+    };
+    readPrivacy();
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'jarvis_privacy_status') readPrivacy();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+
+  useEffect(() => {
     const orbApi = (window as unknown as { jarvisOrb?: ElectronOrbBridge }).jarvisOrb;
+    // Start click-through outside the circular orb hit target
+    void orbApi?.setIgnoreMouseEvents?.(true);
 
     void fetch('/api/orb/state')
       .then((r) => (r.ok ? r.json() : null))
@@ -151,6 +181,15 @@ export const FloatingOrbWindow: React.FC = () => {
         intensity={settings.intensity}
         reducedMotion={settings.reducedMotion}
         label={orbState.activeOperationLabel}
+        micActive={
+          orbState.activeCounts.listening > 0 ||
+          orbState.state === 'listening' ||
+          privacyStatus.micArmed
+        }
+        cameraActive={privacyStatus.cameraActive}
+        onHoverOrbChange={(insideOrb) => {
+          void orbApi?.setIgnoreMouseEvents?.(!insideOrb);
+        }}
         onPrimaryClick={handlePrimaryClick}
         onOpenMenu={handleOpenMenu}
         onDragDelta={(dx, dy) => {

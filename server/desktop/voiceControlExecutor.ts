@@ -20,6 +20,7 @@ import {
   executeCloseUnnecessaryWindows,
   findAndOpenProjectFolder,
 } from './voicePcActions';
+import { discoverPcFeatures } from './pcDiscovery';
 
 const ALLOWLISTED_SETTINGS_TARGETS: Record<string, { target: string; label: string }> = {
   wifi: { target: 'ms-settings:network-wifi', label: 'Wi-Fi settings' },
@@ -57,7 +58,7 @@ export interface FastVoiceExecResult {
 
 export async function executeFastVoiceCommand(
   utterance: string,
-  options?: { ai?: GoogleGenAI | null; approved?: boolean },
+  options?: { ai?: GoogleGenAI | null; approved?: boolean; skillsRootDir?: string },
 ): Promise<FastVoiceExecResult> {
   const t0 = Date.now();
   const intent = parseFastVoiceIntent(utterance);
@@ -437,6 +438,63 @@ export async function executeFastVoiceCommand(
             windowsCount: snap.windows.length,
             elementsCount: snap.elements.length,
           },
+        };
+      }
+
+      case 'open_camera': {
+        return {
+          matched: true,
+          handled: true,
+          ok: true,
+          intent,
+          spokenReply: 'Opening your camera. Please allow camera access if prompted.',
+          durationMs: Date.now() - t0,
+          data: {
+            clientAction: 'open_camera',
+            requiresUserPermission: true,
+          },
+        };
+      }
+
+      case 'close_camera': {
+        return {
+          matched: true,
+          handled: true,
+          ok: true,
+          intent,
+          spokenReply: 'Camera turned off.',
+          durationMs: Date.now() - t0,
+          data: {
+            clientAction: 'close_camera',
+          },
+        };
+      }
+
+      case 'describe_camera': {
+        return {
+          matched: true,
+          handled: true,
+          ok: true,
+          intent,
+          spokenReply: 'Checking your live camera view now.',
+          durationMs: Date.now() - t0,
+          data: {
+            clientAction: 'describe_camera',
+            requiresUserPermission: true,
+          },
+        };
+      }
+
+      case 'discover_pc_features': {
+        const report = await discoverPcFeatures(options?.skillsRootDir || process.cwd());
+        return {
+          matched: true,
+          handled: true,
+          ok: true,
+          intent,
+          spokenReply: report.summary,
+          durationMs: Date.now() - t0,
+          data: report,
         };
       }
 

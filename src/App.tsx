@@ -203,6 +203,22 @@ export default function App() {
   const [liveTranscriptUser, setLiveTranscriptUser] = useState('');
   const [liveTranscriptAssistant, setLiveTranscriptAssistant] = useState('');
   const [visionMode, setVisionMode] = useState<'off' | 'screen' | 'camera'>('off');
+  const [standbyStatus, setStandbyStatus] = useState<'armed' | 'paused' | 'error' | 'stopped'>('stopped');
+
+  // Share real mic/camera privacy status with the separate transparent floating orb window
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        'jarvis_privacy_status',
+        JSON.stringify({
+          micArmed: liveConnected || liveConnecting || (handsFreeEnabled && standbyStatus === 'armed'),
+          cameraActive: visionMode === 'camera',
+        }),
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }, [liveConnected, liveConnecting, handsFreeEnabled, standbyStatus, visionMode]);
   const [diagnosticSnapshot, setDiagnosticSnapshot] = useState<DiagnosticSnapshot | null>(null);
   const [workspaceTimer, setWorkspaceTimer] = useState<WorkspaceTimer | null>(null);
   const [activePipelineRun, setActivePipelineRun] = useState<PipelineRun | null>(null);
@@ -1422,33 +1438,80 @@ export default function App() {
         }
       }, 50);
 
-      // Stream max 1 FPS to Live API and Desktop Perception frame buffer
+      // Stream max 1 FPS to Live API and Desktop Perception frame buffer (only while explicitly active)
       visionIntervalRef.current = window.setInterval(() => {
         const frame = captureVisionFrame();
         if (!frame) return;
         if (wsRef.current?.readyState === WebSocket.OPEN) {
           wsRef.current.send(JSON.stringify({ type: 'video', video: frame.base64 }));
         }
-        if (requested === 'screen') {
-          void fetch('/api/desktop/vision-frame', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              base64: frame.base64,
-              mimeType: frame.mimeType,
-              width: frame.width,
-              height: frame.height,
-              scaleFactor: window.devicePixelRatio || 1,
-              sourceLabel: 'Browser Screen Share',
-            }),
-          }).catch(() => undefined);
-        }
+        void fetch('/api/desktop/vision-frame', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            base64: frame.base64,
+            mimeType: frame.mimeType,
+            width: frame.width,
+            height: frame.height,
+            scaleFactor: window.devicePixelRatio || 1,
+            sourceLabel: requested === 'screen' ? 'Browser Screen Share' : 'Authorized Webcam Feed',
+          }),
+        }).catch(() => undefined);
       }, 1000);
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : `Unable to access ${requested} feed.`,
       );
       stopVision();
+    }
+  };
+
+  const describeCurrentCameraFrame = async (userPrompt: string) => {
+    // Never secretly activate camera: explicitly call toggleVision('camera') which triggers browser permission prompt
+    if (visionMode !== 'camera') {
+      await toggleVision('camera');
+      await new Promise((r) => window.setTimeout(r, 900));
+    }
+    const frame = captureVisionFrame();
+    if (!frame) {
+      speakSystemCue('Camera is active, but no video frame is ready yet. Please try again in a moment.');
+      return;
+    }
+    try {
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: userPrompt || 'Look at this live camera image and briefly describe what is happening.',
+          imageBase64: frame.base64,
+          imageMimeType: frame.mimeType,
+          history: messages.slice(-6).map((m) => ({ role: m.role, content: m.content })),
+          soulContext: {
+            name: soul.name,
+            archetype: soul.archetype,
+            autonomyLevel: soul.autonomyLevel,
+            soulMarkdown: soul.soulMarkdown,
+            memories: memories.slice(0, 12).map((m) => ({ fact: m.fact, category: m.category })),
+            skills: [],
+            tasks: [],
+          },
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { reply?: string; error?: string };
+      if (!res.ok) {
+        const msg =
+          res.status === 429
+            ? 'Vision analysis hit the AI quota limit right now. Please try again shortly.'
+            : data.error || `Camera analysis failed (HTTP ${res.status}).`;
+        setErrorBanner(msg);
+        speakSystemCue(msg);
+        return;
+      }
+      if (data.reply) {
+        speakSystemCue(data.reply.slice(0, 260));
+      }
+    } catch {
+      speakSystemCue('Could not reach the vision service right now.');
     }
   };
 
@@ -1854,11 +1917,26 @@ export default function App() {
             body: JSON.stringify({ command: trailing, approved: false }),
           })
             .then((r) => r.json())
-            .then((res: { spokenReply?: string; ok?: boolean }) => {
-              if (res?.spokenReply) {
-                speakSystemCue(res.spokenReply);
-              }
-            })
+            .then(
+              (res: {
+                spokenReply?: string;
+                ok?: boolean;
+                data?: { clientAction?: 'open_camera' | 'close_camera' | 'describe_camera' };
+              }) => {
+                const clientAction = res?.data?.clientAction;
+                if (clientAction === 'open_camera') {
+                  if (visionMode !== 'camera') void toggleVision('camera');
+                } else if (clientAction === 'close_camera') {
+                  stopVision();
+                } else if (clientAction === 'describe_camera') {
+                  void describeCurrentCameraFrame(trailing);
+                  return;
+                }
+                if (res?.spokenReply) {
+                  speakSystemCue(res.spokenReply);
+                }
+              },
+            )
             .catch(() => {
               speakSystemCue('Could not execute that command right now.');
             });
@@ -1867,6 +1945,9 @@ export default function App() {
         pendingWakeCommandRef.current = trailing;
         playWakeChime();
         void toggleLiveSessionRef.current();
+      },
+      onStatus: (status) => {
+        setStandbyStatus(status);
       },
       onError: (code) => {
         if (code === 'not-allowed' || code === 'service-not-allowed') {
@@ -1888,6 +1969,13 @@ export default function App() {
       void toggleLiveSession();
     } else if (cmd === 'toggle-hands-free') {
       toggleHandsFree();
+    } else if (cmd === 'toggle-camera') {
+      void toggleVision('camera');
+    } else if (cmd === 'quit-assistant') {
+      stopVision();
+      stopLiveSession();
+      const orbApi = (window as unknown as { jarvisOrb?: { sendCommand?: (c: string) => Promise<unknown> } }).jarvisOrb;
+      void orbApi?.sendCommand?.('quit-assistant');
     } else if (cmd === 'stop-operation') {
       if (liveConnected || liveConnecting) {
         stopLiveSession();
@@ -2179,6 +2267,59 @@ export default function App() {
                   </div>
                 </div>
               )}
+
+              {/* Clear privacy status indicators for Mic wake-word & active Camera */}
+              <div className="absolute top-4 left-4 z-10 flex items-center gap-2 pointer-events-auto">
+                <button
+                  type="button"
+                  onClick={toggleHandsFree}
+                  title="Click to arm or disable wake-word listening"
+                  className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-mono cursor-pointer transition-colors ${
+                    liveConnected
+                      ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200'
+                      : handsFreeEnabled && standbyStatus === 'armed'
+                        ? 'bg-blue-500/20 border-blue-400/40 text-blue-200'
+                        : handsFreeEnabled && standbyStatus === 'paused'
+                          ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                          : 'bg-[#0E131D]/90 border-white/15 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      liveConnected
+                        ? 'bg-cyan-400 animate-pulse'
+                        : handsFreeEnabled && standbyStatus === 'armed'
+                          ? 'bg-sky-400 animate-pulse'
+                          : handsFreeEnabled && standbyStatus === 'paused'
+                            ? 'bg-amber-400'
+                            : 'bg-slate-600'
+                    }`}
+                  />
+                  <span>
+                    {liveConnected
+                      ? 'MIC LIVE'
+                      : handsFreeEnabled
+                        ? standbyStatus === 'armed'
+                          ? 'MIC ARMED'
+                          : standbyStatus === 'paused'
+                            ? 'MIC RECOVERING'
+                            : 'MIC ON'
+                        : 'MIC OFF'}
+                  </span>
+                </button>
+
+                {visionMode === 'camera' && (
+                  <button
+                    type="button"
+                    onClick={stopVision}
+                    title="Camera is active — click to stop"
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded-md border bg-rose-500/20 border-rose-400/50 text-rose-200 text-[11px] font-mono cursor-pointer"
+                  >
+                    <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
+                    <span>CAM ON</span>
+                  </button>
+                )}
+              </div>
 
               {/* Subtle Picture-in-Picture preview when Screen or Camera Vision is active */}
               {visionMode !== 'off' && (

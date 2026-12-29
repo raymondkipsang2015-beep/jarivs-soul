@@ -19,6 +19,14 @@ contextBridge.exposeInMainWorld('jarvisDesktop', {
   appControl: (params) => ipcRenderer.invoke('jarvis:app-control', params),
   readClipboard: () => ipcRenderer.invoke('jarvis:read-clipboard'),
   writeClipboard: (text) => ipcRenderer.invoke('jarvis:write-clipboard', text),
+  getSystemStats: () => ipcRenderer.invoke('jarvis:get-system-stats'),
+  setScreenFreeze: (params) => ipcRenderer.invoke('jarvis:set-screen-freeze', params || {}),
+  getScreenFreezeStatus: () => ipcRenderer.invoke('jarvis:get-screen-freeze-status'),
+  onScreenFreeze: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('jarvis:screen-freeze', handler);
+    return () => ipcRenderer.removeListener('jarvis:screen-freeze', handler);
+  },
   triggerEmergencyStop: (reason) => ipcRenderer.invoke('jarvis:emergency-stop', reason),
   onEmergencyStop: (callback) => {
     const handler = (_event, payload) => callback(payload);
@@ -36,6 +44,7 @@ contextBridge.exposeInMainWorld('jarvisOrb', {
   endDrag: () => ipcRenderer.invoke('jarvis:orb-drag-end'),
   openMenu: () => ipcRenderer.invoke('jarvis:orb-open-menu'),
   closeMenu: () => ipcRenderer.invoke('jarvis:orb-close-menu'),
+  setIgnoreMouseEvents: (ignore) => ipcRenderer.invoke('jarvis:orb-set-ignore-mouse', Boolean(ignore)),
   sendCommand: (command, payload) => ipcRenderer.invoke('jarvis:orb-command', { command, payload }),
   ackError: (errorId) => ipcRenderer.invoke('jarvis:orb-ack-error', errorId),
   onState: (callback) => {

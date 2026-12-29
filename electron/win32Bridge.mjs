@@ -1277,7 +1277,9 @@ class WarmWin32Worker {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Warm Win32 command "${cmd}" timed out after ${timeoutMs}ms.`));
+        // If a PowerShell script hangs the STA pipeline, reset the worker so future commands and emergency input release never stay wedged.
+        this.dispose();
+        reject(new Error(`Warm Win32 command "${cmd}" timed out after ${timeoutMs}ms. Worker reset for recovery.`));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       this.proc.stdin.write(lineB64 + '\n');

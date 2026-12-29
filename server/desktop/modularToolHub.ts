@@ -21,6 +21,7 @@ import {
   runProjectCheck,
   searchProjectCode,
 } from '../workspaceCoder';
+import { discoverPcFeatures } from './pcDiscovery';
 
 export type ModularToolCategory =
   | 'desktop'
@@ -52,6 +53,13 @@ const TOOL_SPECS: Array<Omit<ModularToolSpec, 'availableNow'>> = [
     id: 'system.diagnose_performance',
     category: 'system',
     description: 'Identify RAM/CPU pressure and top resource-consuming processes.',
+    riskLevel: 'safe',
+    requiresWindowsElectron: false,
+  },
+  {
+    id: 'system.discover_pc_features',
+    category: 'system',
+    description: 'Discover hardware, storage, network, dev tools, active Skill Forge skills, and Windows devices/apps.',
     riskLevel: 'safe',
     requiresWindowsElectron: false,
   },
@@ -184,6 +192,11 @@ export async function executeModularTool(
         typeof args.limit === 'number' ? args.limit : 8,
       );
       return { ok: data.ok, toolId, durationMs: Date.now() - t0, data };
+    }
+    case 'system.discover_pc_features': {
+      const rootDir = typeof args.skillsRootDir === 'string' ? args.skillsRootDir : process.cwd();
+      const data = await discoverPcFeatures(rootDir);
+      return { ok: true, toolId, durationMs: Date.now() - t0, data };
     }
     case 'network.diagnostics': {
       const data = await runNetworkDiagnostics(
@@ -337,6 +350,14 @@ export function buildAutonomousPlan(goal: string): {
       { phase: 'EXECUTE', action: 'Request user approval and move files with rollback manifest.', toolId: 'files.organize_folder', requiresApproval: true },
       { phase: 'OBSERVE', action: 'Confirm moved counts and manifest file creation.' },
       { phase: 'VERIFY', action: 'Report organized categories honestly.' },
+    );
+  } else if (/\b(discover|installed apps|webcam|microphone|bluetooth|hardware|battery|devices|what can you access)\b/.test(low)) {
+    intent = 'pc_discovery';
+    recommendedTools.push('system.discover_pc_features');
+    steps.push(
+      { phase: 'PLAN', action: 'Inspect host OS, CPU/RAM, storage, network, dev tools, active skills, and Windows PnP devices.' },
+      { phase: 'EXECUTE', action: 'Run PC capability discovery.', toolId: 'system.discover_pc_features' },
+      { phase: 'VERIFY', action: 'Report discovered capabilities and honestly note any platform limits.' },
     );
   } else if (/\b(performance|slow|lag|cpu|ram|memory|culprit|heating|fan)\b/.test(low)) {
     intent = 'performance_diagnosis';
