@@ -1773,6 +1773,23 @@ export default function App() {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ reason: 'Spoken emergency stop in hands-free mode' }),
             }).catch(() => undefined);
+          } else if (voiceAction === 'freeze_screen') {
+            void fetch('/api/desktop/freeze', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ frozen: true, reason: 'Spoken command: Freeze screen' }),
+            })
+              .then((r) => r.json())
+              .then((d: { note?: string }) => speakSystemCue(d.note || 'Freeze overlay requested.'))
+              .catch(() => speakSystemCue('Could not activate screen freeze.'));
+          } else if (voiceAction === 'unfreeze_screen') {
+            void fetch('/api/desktop/freeze', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ frozen: false, reason: 'Spoken command: Unfreeze screen' }),
+            })
+              .then(() => speakSystemCue('Screen unfrozen.'))
+              .catch(() => speakSystemCue('Could not unfreeze screen.'));
           } else if (voiceAction === 'reset_emergency') {
             speakSystemCue('Emergency stop cleared.');
             void fetch('/api/desktop/emergency-reset', { method: 'POST' }).catch(() => undefined);

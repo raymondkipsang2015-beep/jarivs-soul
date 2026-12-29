@@ -123,8 +123,11 @@ export interface UnifiedFunctionCall {
   args: Record<string, unknown>;
 }
 
+export type TaskComplexity = 'light' | 'standard' | 'reasoning' | 'coding';
+
 export interface UnifiedGenerateRequest {
   model?: string;
+  taskComplexity?: TaskComplexity;
   contents: unknown;
   config?: {
     systemInstruction?: string;
@@ -210,6 +213,56 @@ export function getProviderApiKey(id: ProviderId): string {
       return (process.env.OPPER_API_KEY || '').trim();
     case 'openai':
       return (process.env.OPENAI_API_KEY || '').trim();
+  }
+}
+
+export function classifyTaskComplexity(text: string): TaskComplexity {
+  const s = String(text || '').trim().toLowerCase();
+  if (!s) return 'light';
+  if (
+    /\b(refactor|debug|architect|compile|typescript|stack trace|unit test|vitest|bug|codebase|patch|implement|function|class|module|sql|regex|api route|algorithm|fix the error)\b/.test(
+      s,
+    )
+  ) {
+    return 'coding';
+  }
+  if (
+    s.length > 320 ||
+    /\b(compare|analyze|plan|strategy|multi-step|research|evaluate|diagnose|explain why|step by step|pros and cons|tradeoff)\b/.test(
+      s,
+    )
+  ) {
+    return 'reasoning';
+  }
+  const isMultiStep = /\b(and|then|after|before|while|also)\b/.test(s);
+  if (
+    !isMultiStep &&
+    s.length <= 65 &&
+    /^(hi|hello|hey|status|time|date|open |launch |close |pause|resume|stop|briefing|ping|thanks|ok|yes|no)\b/.test(
+      s,
+    )
+  ) {
+    return 'light';
+  }
+  return 'standard';
+}
+
+export function selectGeminiModelForComplexity(
+  complexity: TaskComplexity | undefined,
+  requestedModel?: string,
+): string {
+  const defaultModel = 'gemini-4-hydrogen';
+  if (requestedModel && requestedModel !== defaultModel) {
+    return requestedModel;
+  }
+  switch (complexity) {
+    case 'light':
+      return 'gemini-3.1-flash-lite';
+    case 'reasoning':
+    case 'coding':
+    case 'standard':
+    default:
+      return requestedModel || defaultModel;
   }
 }
 
@@ -677,7 +730,7 @@ async function callGeminiProvider(
     throw Object.assign(new Error('401 GEMINI_API_KEY is not configured'), { statusCode: 401 });
   }
   const client = ai || new GoogleGenAI({ apiKey: key });
-  const preferredModel = req.model || 'gemini-4-hydrogen';
+  const preferredModel = selectGeminiModelForComplexity(req.taskComplexity, req.model);
   const candidateModels =
     preferredModel === 'gemini-3.1-flash-lite'
       ? ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']

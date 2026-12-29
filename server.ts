@@ -82,6 +82,7 @@ import {
 } from './server/proactiveMonitor';
 import {
   ALL_PROVIDER_IDS,
+  classifyTaskComplexity,
   generateUnifiedContent,
   getProviderRouterSnapshot,
   hasAnyAiProviderConfigured,
@@ -90,7 +91,31 @@ import {
   safeParseAiJson,
   sanitizeErrorMessage,
   setProviderOrder,
+  TaskComplexity,
 } from './server/aiProviderRouter';
+import {
+  executeFileManagerOperation,
+  FileManagerOperation,
+  getDefaultSafeFileRoots,
+} from './server/desktop/fileManager';
+import {
+  editProjectFileWithBackup,
+  inspectProjectTree,
+  ProjectCheckKind,
+  readProjectFiles,
+  runProjectCheck,
+  searchProjectCode,
+} from './server/workspaceCoder';
+import {
+  freezeScreenState,
+  getScreenFreezeStatus,
+  unfreezeScreenState,
+} from './server/desktop/screenFreeze';
+import {
+  executeCloseUnnecessaryWindows,
+  findAndOpenProjectFolder,
+  readDocumentFast,
+} from './server/desktop/voicePcActions';
 import {
   apiNotFoundHandler,
   jsonSyntaxErrorHandler,
@@ -487,6 +512,60 @@ const generateBriefingDecl: FunctionDeclaration = {
   },
 };
 
+const manageFilesDecl: FunctionDeclaration = {
+  name: 'manage_files',
+  description:
+    'Inspect, find, read, create, copy, move, or safely delete files inside allowed user folders (workspace, Desktop, Documents, Downloads, Pictures, Music, Videos). Read-only actions execute immediately; modifying or deleting files requires explicit user approval.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      operation: {
+        type: Type.STRING,
+        description:
+          'One of: list_directory, find_files, read_text_file, get_file_info, create_folder, write_file, copy_path, move_path, delete_path.',
+      },
+      targetPath: { type: Type.STRING, description: 'Target file or directory path.' },
+      destinationPath: {
+        type: Type.STRING,
+        description: 'Destination path (required for copy_path and move_path).',
+      },
+      query: { type: Type.STRING, description: 'Search substring for find_files.' },
+      content: { type: Type.STRING, description: 'UTF-8 content for write_file.' },
+      maxDepth: { type: Type.NUMBER, description: 'Maximum recursion depth for find_files (1-6).' },
+    },
+    required: ['operation', 'targetPath'],
+  },
+};
+
+const projectCoderDecl: FunctionDeclaration = {
+  name: 'project_coder',
+  description:
+    'Inspect project structure, read multiple source files, search code, run allowlisted checks (test, lint, build), or propose edits with automatic backup. Source file edits always require explicit user approval.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      action: {
+        type: Type.STRING,
+        description: 'One of: tree, read, search, check, edit.',
+      },
+      paths: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: 'Relative paths to read (for action=read, max 8 files).',
+      },
+      filePath: { type: Type.STRING, description: 'Relative path to edit (for action=edit).' },
+      content: { type: Type.STRING, description: 'New file contents (for action=edit).' },
+      query: { type: Type.STRING, description: 'Code search substring (for action=search).' },
+      checkKind: {
+        type: Type.STRING,
+        description: 'Allowlisted npm check (for action=check): test, lint, or build.',
+      },
+      maxDepth: { type: Type.NUMBER, description: 'Tree depth (for action=tree, 1-5).' },
+    },
+    required: ['action'],
+  },
+};
+
 const liveRunPowerShellDecl: FunctionDeclaration = {
   ...runPowerShellDecl,
   behavior: Behavior.NON_BLOCKING,
@@ -509,6 +588,90 @@ const liveGetPcTelemetryDecl: FunctionDeclaration = {
 };
 const liveGenerateBriefingDecl: FunctionDeclaration = {
   ...generateBriefingDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const screenFreezeDecl: FunctionDeclaration = {
+  name: 'screen_freeze',
+  description:
+    'Safely activate or release the reversible Jarvis screen-freeze overlay (distinct from emergency stop). Always includes an automatic safety timeout and can be released anytime by voice ("unfreeze screen"), hotkey, or emergency stop.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      frozen: { type: Type.BOOLEAN, description: 'true to freeze overlay, false to unfreeze.' },
+      reason: { type: Type.STRING, description: 'Short explanation shown on the overlay.' },
+      timeoutSec: { type: Type.NUMBER, description: 'Auto-unfreeze timeout in seconds (5-300, default 60).' },
+    },
+    required: ['frozen'],
+  },
+};
+
+const readDocumentFastDecl: FunctionDeclaration = {
+  name: 'read_document_fast',
+  description:
+    'Quickly read supported text, markdown, JSON, CSV, log, or code documents directly from allowed user folders without slow screenshots or OCR, returning both content and a speech-ready summary.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      filePath: { type: Type.STRING, description: 'Path to the document inside allowed user folders.' },
+      maxChars: { type: Type.NUMBER, description: 'Maximum characters to return (200-20000).' },
+    },
+    required: ['filePath'],
+  },
+};
+
+const findProjectFolderDecl: FunctionDeclaration = {
+  name: 'find_project_folder',
+  description:
+    'Find a project or folder by name inside allowed user directories (Desktop, Documents, Downloads, workspace) and optionally open it in Windows File Explorer.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      query: { type: Type.STRING, description: 'Folder or project name to find.' },
+      open: { type: Type.BOOLEAN, description: 'Whether to open the best match in File Explorer (default true).' },
+    },
+    required: ['query'],
+  },
+};
+
+const cleanupWindowsDecl: FunctionDeclaration = {
+  name: 'cleanup_windows',
+  description:
+    'Minimize or close unnecessary non-critical desktop windows while protecting Jarvis, Explorer, Windows shell, and specified apps. Closing windows always requires explicit user approval.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      mode: { type: Type.STRING, description: 'minimize (safe, instant) or close (requires approval).' },
+      keepTitles: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: 'Window titles or process names to keep open.',
+      },
+    },
+  },
+};
+
+const liveManageFilesDecl: FunctionDeclaration = {
+  ...manageFilesDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const liveProjectCoderDecl: FunctionDeclaration = {
+  ...projectCoderDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const liveScreenFreezeDecl: FunctionDeclaration = {
+  ...screenFreezeDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const liveReadDocumentFastDecl: FunctionDeclaration = {
+  ...readDocumentFastDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const liveFindProjectFolderDecl: FunctionDeclaration = {
+  ...findProjectFolderDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const liveCleanupWindowsDecl: FunctionDeclaration = {
+  ...cleanupWindowsDecl,
   behavior: Behavior.NON_BLOCKING,
 };
 
@@ -889,6 +1052,7 @@ interface ToolActionResult {
 
 async function generateChatWithFallback(req: {
   model?: string;
+  taskComplexity?: TaskComplexity;
   contents: unknown;
   config?: {
     systemInstruction?: string;
@@ -898,6 +1062,7 @@ async function generateChatWithFallback(req: {
 }) {
   return generateUnifiedContent(ai, {
     model: req.model || 'gemini-4-hydrogen',
+    taskComplexity: req.taskComplexity,
     contents: req.contents,
     config: req.config,
   });
@@ -1070,6 +1235,12 @@ async function startServer() {
             searchInBrowserDecl,
             getPcTelemetryDecl,
             generateBriefingDecl,
+            manageFilesDecl,
+            projectCoderDecl,
+            screenFreezeDecl,
+            readDocumentFastDecl,
+            findProjectFolderDecl,
+            cleanupWindowsDecl,
             ...dynamicDeclarations,
           ],
         },
@@ -1087,12 +1258,14 @@ async function startServer() {
         pipelineRunId?: string;
       }
 
+      const requestComplexity = classifyTaskComplexity(safeMessage);
       const toolConfig = { includeServerSideToolInvocations: true };
       const toolActions: ToolActionResult[] = [];
       const executionSteps: ServerExecutionStep[] = [];
       let conversationContents: unknown[] = [...contents];
       let finalResponse = await generateChatWithFallback({
         model: 'gemini-4-hydrogen',
+        taskComplexity: requestComplexity,
         contents: conversationContents,
         config: {
           systemInstruction,
@@ -1514,6 +1687,202 @@ async function startServer() {
               };
             }
 
+            if (callName === 'manage_files') {
+              const op = String(args.operation || '') as FileManagerOperation;
+              // AI-initiated calls NEVER bypass user approval for mutating operations.
+              const result = executeFileManagerOperation({
+                operation: op,
+                targetPath: typeof args.targetPath === 'string' ? args.targetPath : undefined,
+                destinationPath:
+                  typeof args.destinationPath === 'string' ? args.destinationPath : undefined,
+                query: typeof args.query === 'string' ? args.query : undefined,
+                content: typeof args.content === 'string' ? args.content : undefined,
+                maxDepth: typeof args.maxDepth === 'number' ? args.maxDepth : undefined,
+                approved: false,
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'manage_files',
+                title: `File Manager: ${op || 'unknown'}`,
+                status: result.ok ? 'completed' : result.requiresApproval ? 'awaiting_approval' : 'error',
+                detail: result.requiresApproval
+                  ? result.safetyReason || 'Approval required before modifying files.'
+                  : result.ok
+                    ? 'File operation completed.'
+                    : result.error || 'File operation failed.',
+                output: result,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result as unknown as Record<string, unknown>,
+                },
+              };
+            }
+
+            if (callName === 'project_coder') {
+              const action = String(args.action || '').trim();
+              let responsePayload: Record<string, unknown>;
+              if (action === 'tree') {
+                responsePayload = inspectProjectTree({
+                  maxDepth: typeof args.maxDepth === 'number' ? args.maxDepth : 3,
+                }) as unknown as Record<string, unknown>;
+              } else if (action === 'read') {
+                const paths = Array.isArray(args.paths)
+                  ? args.paths.map((p) => String(p))
+                  : typeof args.filePath === 'string'
+                    ? [args.filePath]
+                    : [];
+                responsePayload = readProjectFiles(paths) as unknown as Record<string, unknown>;
+              } else if (action === 'search') {
+                responsePayload = searchProjectCode(String(args.query || '')) as unknown as Record<string, unknown>;
+              } else if (action === 'check') {
+                const checkKind = String(args.checkKind || 'test') as ProjectCheckKind;
+                responsePayload = (await runProjectCheck(checkKind)) as unknown as Record<string, unknown>;
+              } else if (action === 'edit') {
+                // AI-initiated edits ALWAYS require explicit user approval.
+                responsePayload = editProjectFileWithBackup({
+                  filePath: String(args.filePath || ''),
+                  content: String(args.content ?? ''),
+                  approved: false,
+                }) as unknown as Record<string, unknown>;
+              } else {
+                responsePayload = {
+                  ok: false,
+                  error: `Unsupported project_coder action: ${action}`,
+                };
+              }
+              const needsApproval = responsePayload.requiresApproval === true;
+              const isOk = responsePayload.ok !== false && !needsApproval;
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'project_coder',
+                title: `Workspace Coder: ${action || 'unknown'}`,
+                status: isOk ? 'completed' : needsApproval ? 'awaiting_approval' : 'error',
+                detail: needsApproval
+                  ? String(responsePayload.safetyReason || 'Approval required for code edits.')
+                  : isOk
+                    ? 'Workspace coding operation completed.'
+                    : String(responsePayload.error || 'Workspace coding operation failed.'),
+                output: responsePayload,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: responsePayload,
+                },
+              };
+            }
+
+            if (callName === 'screen_freeze') {
+              const wantFreeze = Boolean(args.frozen);
+              const result = wantFreeze
+                ? await freezeScreenState({
+                    reason: typeof args.reason === 'string' ? args.reason : undefined,
+                    timeoutSec: typeof args.timeoutSec === 'number' ? args.timeoutSec : undefined,
+                  })
+                : await unfreezeScreenState({
+                    reason: typeof args.reason === 'string' ? args.reason : 'Voice/chat command',
+                  });
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'screen_freeze',
+                title: wantFreeze ? 'Activate Screen Freeze Overlay' : 'Unfreeze Screen Overlay',
+                status: result.ok ? 'completed' : 'error',
+                detail: result.note,
+                output: result,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result as unknown as Record<string, unknown>,
+                },
+              };
+            }
+
+            if (callName === 'read_document_fast') {
+              const result = readDocumentFast(String(args.filePath || ''), {
+                maxChars: typeof args.maxChars === 'number' ? args.maxChars : undefined,
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'read_document_fast',
+                title: `Fast Document Read (${result.durationMs}ms)`,
+                status: result.ok ? 'completed' : 'error',
+                detail: result.ok
+                  ? `Read ${result.wordCount ?? 0} words from ${result.path}`
+                  : result.error || 'Could not read document.',
+                output: result,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result as unknown as Record<string, unknown>,
+                },
+              };
+            }
+
+            if (callName === 'find_project_folder') {
+              const result = await findAndOpenProjectFolder(String(args.query || ''), {
+                open: args.open !== false,
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'find_project_folder',
+                title: `Find Project Folder: ${String(args.query || '')}`,
+                status: result.ok ? 'completed' : 'error',
+                detail: result.note,
+                output: result,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result as unknown as Record<string, unknown>,
+                },
+              };
+            }
+
+            if (callName === 'cleanup_windows') {
+              const mode = args.mode === 'close' ? 'close' : 'minimize';
+              const keepTitles = Array.isArray(args.keepTitles)
+                ? args.keepTitles.map((t) => String(t))
+                : undefined;
+              // AI-initiated close mode ALWAYS requires explicit user approval.
+              const result = await executeCloseUnnecessaryWindows({
+                mode,
+                keepTitles,
+                approved: false,
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'cleanup_windows',
+                title: mode === 'close' ? 'Close Unnecessary Windows' : 'Minimize Unnecessary Windows',
+                status: result.ok
+                  ? 'completed'
+                  : result.requiresApproval
+                    ? 'awaiting_approval'
+                    : 'error',
+                detail: result.requiresApproval
+                  ? result.safetyReason || 'Approval required before closing windows.'
+                  : result.ok
+                    ? `${result.actedTitles.length} window(s) ${mode === 'close' ? 'closed' : 'minimized'}.`
+                    : result.error || 'Window cleanup failed.',
+                output: result,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result as unknown as Record<string, unknown>,
+                },
+              };
+            }
+
             if (callName === 'auto_forge_skill') {
               const goal = String(args.goal || '').trim();
               if (goal) {
@@ -1659,6 +2028,7 @@ async function startServer() {
 
         finalResponse = await generateChatWithFallback({
           model: 'gemini-4-hydrogen',
+          taskComplexity: requestComplexity,
           contents: conversationContents,
           config: {
             systemInstruction,
@@ -2377,8 +2747,13 @@ async function startServer() {
 
   app.post('/api/desktop/emergency-stop', (req, res) => {
     const { reason } = (req.body || {}) as { reason?: string };
+    // Emergency stop always releases any active screen freeze overlay so the user is never locked out.
+    void unfreezeScreenState({
+      reason: reason || 'Emergency stop triggered',
+      eventType: 'emergency_unfreeze',
+    });
     const status = triggerGlobalEmergencyStop(reason || 'Emergency Stop triggered');
-    return res.json({ ok: true, status });
+    return res.json({ ok: true, status, screenFreeze: getScreenFreezeStatus() });
   });
 
   app.post('/api/desktop/emergency-reset', (_req, res) => {
@@ -2496,6 +2871,153 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'Benchmark execution failed.',
       });
     }
+  });
+
+  // --- Safe User File Manager ---
+  app.get('/api/desktop/files/roots', (_req, res) => {
+    return res.json({ roots: getDefaultSafeFileRoots() });
+  });
+
+  app.post('/api/desktop/files', (req, res) => {
+    const body = (req.body || {}) as {
+      operation?: FileManagerOperation;
+      targetPath?: string;
+      destinationPath?: string;
+      query?: string;
+      content?: string;
+      maxDepth?: number;
+      approved?: boolean;
+    };
+    if (!body.operation) {
+      return res.status(400).json({ ok: false, error: 'operation is required.' });
+    }
+    const result = executeFileManagerOperation({
+      operation: body.operation,
+      targetPath: body.targetPath,
+      destinationPath: body.destinationPath,
+      query: body.query,
+      content: body.content,
+      maxDepth: body.maxDepth,
+      approved: body.approved === true,
+    });
+    if (result.requiresApproval) {
+      return res.status(403).json(result);
+    }
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  // --- Workspace Coding Intelligence ---
+  app.post('/api/coder/tree', (req, res) => {
+    const body = (req.body || {}) as { maxDepth?: number };
+    return res.json(inspectProjectTree({ maxDepth: body.maxDepth }));
+  });
+
+  app.post('/api/coder/read', (req, res) => {
+    const body = (req.body || {}) as { paths?: string[] };
+    if (!Array.isArray(body.paths)) {
+      return res.status(400).json({ error: 'paths array is required.' });
+    }
+    return res.json(readProjectFiles(body.paths.map((p) => String(p))));
+  });
+
+  app.post('/api/coder/search', (req, res) => {
+    const body = (req.body || {}) as { query?: string; caseSensitive?: boolean; maxHits?: number };
+    if (!body.query || !String(body.query).trim()) {
+      return res.status(400).json({ error: 'query is required.' });
+    }
+    return res.json(
+      searchProjectCode(String(body.query), {
+        caseSensitive: Boolean(body.caseSensitive),
+        maxHits: body.maxHits,
+      }),
+    );
+  });
+
+  app.post('/api/coder/edit', (req, res) => {
+    const body = (req.body || {}) as { filePath?: string; content?: string; approved?: boolean };
+    if (!body.filePath) {
+      return res.status(400).json({ ok: false, error: 'filePath is required.' });
+    }
+    const result = editProjectFileWithBackup({
+      filePath: String(body.filePath),
+      content: String(body.content ?? ''),
+      approved: body.approved === true,
+    });
+    if (result.requiresApproval) {
+      return res.status(403).json(result);
+    }
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/coder/check', async (req, res) => {
+    const body = (req.body || {}) as { kind?: ProjectCheckKind };
+    const kind = String(body.kind || '') as ProjectCheckKind;
+    if (kind !== 'test' && kind !== 'lint' && kind !== 'build') {
+      return res.status(400).json({
+        ok: false,
+        error: 'kind must be one of: test, lint, build.',
+      });
+    }
+    const result = await runProjectCheck(kind);
+    return res.status(result.ok ? 200 : 500).json(result);
+  });
+
+  // --- Safe Screen Freeze Overlay & Fast Voice PC Actions ---
+  app.get('/api/desktop/freeze', (_req, res) => {
+    return res.json({ ok: true, status: getScreenFreezeStatus() });
+  });
+
+  app.post('/api/desktop/freeze', async (req, res) => {
+    const body = (req.body || {}) as {
+      frozen?: boolean;
+      reason?: string;
+      timeoutSec?: number;
+    };
+    if (typeof body.frozen !== 'boolean') {
+      return res.status(400).json({ ok: false, error: 'frozen boolean is required.' });
+    }
+    const result = body.frozen
+      ? await freezeScreenState({ reason: body.reason, timeoutSec: body.timeoutSec })
+      : await unfreezeScreenState({ reason: body.reason });
+    return res.json(result);
+  });
+
+  app.post('/api/desktop/document/read', (req, res) => {
+    const body = (req.body || {}) as { filePath?: string; maxChars?: number };
+    if (!body.filePath) {
+      return res.status(400).json({ ok: false, error: 'filePath is required.' });
+    }
+    const result = readDocumentFast(String(body.filePath), { maxChars: body.maxChars });
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/desktop/project/find-open', async (req, res) => {
+    const body = (req.body || {}) as { query?: string; open?: boolean; maxDepth?: number };
+    if (!body.query || !String(body.query).trim()) {
+      return res.status(400).json({ ok: false, error: 'query is required.' });
+    }
+    const result = await findAndOpenProjectFolder(String(body.query), {
+      open: body.open !== false,
+      maxDepth: body.maxDepth,
+    });
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/desktop/windows/cleanup', async (req, res) => {
+    const body = (req.body || {}) as {
+      mode?: 'minimize' | 'close';
+      keepTitles?: string[];
+      approved?: boolean;
+    };
+    const result = await executeCloseUnnecessaryWindows({
+      mode: body.mode === 'close' ? 'close' : 'minimize',
+      keepTitles: Array.isArray(body.keepTitles) ? body.keepTitles.map((t) => String(t)) : undefined,
+      approved: body.approved === true,
+    });
+    if (result.requiresApproval) {
+      return res.status(403).json(result);
+    }
+    return res.status(result.ok ? 200 : 400).json(result);
   });
 
   // --- Proactive Awareness, Live PC Telemetry & Morning Briefings ---
@@ -2994,6 +3516,7 @@ async function startServer() {
         hasPendingApproval,
         hasActiveTask,
         emergencyStopped: runtime.emergencyStopped,
+        screenFrozen: getScreenFreezeStatus().frozen,
       });
 
       const now = Date.now();
@@ -3006,11 +3529,31 @@ async function startServer() {
 
         try {
           if (action === 'emergency_stop') {
+            void unfreezeScreenState({
+              reason: 'Spoken emergency stop',
+              eventType: 'emergency_unfreeze',
+            });
             triggerGlobalEmergencyStop('Spoken voice command: Emergency stop');
             sendJson({
               type: 'voiceControl',
               action,
-              message: 'Emergency stop activated. All desktop actions halted.',
+              message: 'Emergency stop activated. All desktop actions halted and any freeze overlay released.',
+            });
+          } else if (action === 'freeze_screen') {
+            void freezeScreenState({ reason: 'Spoken voice command: Freeze screen' }).then((r) => {
+              sendJson({
+                type: 'voiceControl',
+                action,
+                message: r.note,
+              });
+            });
+          } else if (action === 'unfreeze_screen') {
+            void unfreezeScreenState({ reason: 'Spoken voice command: Unfreeze screen' }).then((r) => {
+              sendJson({
+                type: 'voiceControl',
+                action,
+                message: r.note,
+              });
             });
           } else if (action === 'reset_emergency') {
             resetGlobalEmergencyStop();
@@ -3163,6 +3706,12 @@ async function startServer() {
                 liveSearchInBrowserDecl,
                 liveGetPcTelemetryDecl,
                 liveGenerateBriefingDecl,
+                liveManageFilesDecl,
+                liveProjectCoderDecl,
+                liveScreenFreezeDecl,
+                liveReadDocumentFastDecl,
+                liveFindProjectFolderDecl,
+                liveCleanupWindowsDecl,
                 ...liveDynamicDecls,
               ],
             },
@@ -3567,6 +4116,149 @@ async function startServer() {
                           id: call.id,
                           name: callName,
                           response: briefing as unknown as Record<string, unknown>,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'manage_files') {
+                    const op = String(callArgs.operation || '') as FileManagerOperation;
+                    const result = executeFileManagerOperation({
+                      operation: op,
+                      targetPath: typeof callArgs.targetPath === 'string' ? callArgs.targetPath : undefined,
+                      destinationPath:
+                        typeof callArgs.destinationPath === 'string' ? callArgs.destinationPath : undefined,
+                      query: typeof callArgs.query === 'string' ? callArgs.query : undefined,
+                      content: typeof callArgs.content === 'string' ? callArgs.content : undefined,
+                      maxDepth: typeof callArgs.maxDepth === 'number' ? callArgs.maxDepth : undefined,
+                      approved: false,
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result as unknown as Record<string, unknown>,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'project_coder') {
+                    const action = String(callArgs.action || '').trim();
+                    let responsePayload: Record<string, unknown>;
+                    if (action === 'tree') {
+                      responsePayload = inspectProjectTree({
+                        maxDepth: typeof callArgs.maxDepth === 'number' ? callArgs.maxDepth : 3,
+                      }) as unknown as Record<string, unknown>;
+                    } else if (action === 'read') {
+                      const paths = Array.isArray(callArgs.paths)
+                        ? callArgs.paths.map((p) => String(p))
+                        : typeof callArgs.filePath === 'string'
+                          ? [callArgs.filePath]
+                          : [];
+                      responsePayload = readProjectFiles(paths) as unknown as Record<string, unknown>;
+                    } else if (action === 'search') {
+                      responsePayload = searchProjectCode(String(callArgs.query || '')) as unknown as Record<string, unknown>;
+                    } else if (action === 'check') {
+                      const checkKind = String(callArgs.checkKind || 'test') as ProjectCheckKind;
+                      responsePayload = (await runProjectCheck(checkKind)) as unknown as Record<string, unknown>;
+                    } else if (action === 'edit') {
+                      responsePayload = editProjectFileWithBackup({
+                        filePath: String(callArgs.filePath || ''),
+                        content: String(callArgs.content ?? ''),
+                        approved: false,
+                      }) as unknown as Record<string, unknown>;
+                    } else {
+                      responsePayload = {
+                        ok: false,
+                        error: `Unsupported project_coder action: ${action}`,
+                      };
+                    }
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: responsePayload,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'screen_freeze') {
+                    const wantFreeze = Boolean(callArgs.frozen);
+                    const result = wantFreeze
+                      ? await freezeScreenState({
+                          reason: typeof callArgs.reason === 'string' ? callArgs.reason : undefined,
+                          timeoutSec: typeof callArgs.timeoutSec === 'number' ? callArgs.timeoutSec : undefined,
+                        })
+                      : await unfreezeScreenState({
+                          reason: typeof callArgs.reason === 'string' ? callArgs.reason : 'Live voice command',
+                        });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result as unknown as Record<string, unknown>,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'read_document_fast') {
+                    const result = readDocumentFast(String(callArgs.filePath || ''), {
+                      maxChars: typeof callArgs.maxChars === 'number' ? callArgs.maxChars : undefined,
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result as unknown as Record<string, unknown>,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'find_project_folder') {
+                    const result = await findAndOpenProjectFolder(String(callArgs.query || ''), {
+                      open: callArgs.open !== false,
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result as unknown as Record<string, unknown>,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'cleanup_windows') {
+                    const mode = callArgs.mode === 'close' ? 'close' : 'minimize';
+                    const keepTitles = Array.isArray(callArgs.keepTitles)
+                      ? callArgs.keepTitles.map((t) => String(t))
+                      : undefined;
+                    const result = await executeCloseUnnecessaryWindows({
+                      mode,
+                      keepTitles,
+                      approved: false,
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result as unknown as Record<string, unknown>,
                         },
                       ],
                     });

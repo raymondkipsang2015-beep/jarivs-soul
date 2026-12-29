@@ -1,6 +1,11 @@
 import { EventEmitter } from 'node:events';
 import { GoogleGenAI, Type } from '@google/genai';
-import { generateUnifiedContent, hasAnyAiProviderConfigured, safeParseAiJson } from '../aiProviderRouter';
+import {
+  classifyTaskComplexity,
+  generateUnifiedContent,
+  hasAnyAiProviderConfigured,
+  safeParseAiJson,
+} from '../aiProviderRouter';
 import {
   AppControlParams,
   BrowserContextState,
@@ -1048,6 +1053,7 @@ async function planNextDesktopStep(
 
   const response = await generateUnifiedContent(ai, {
     model: 'gemini-4-hydrogen',
+    taskComplexity: classifyTaskComplexity(task.goal),
     contents: { parts },
     config: {
       responseMimeType: 'application/json',
@@ -1697,6 +1703,7 @@ async function runAgentLoop(ai: GoogleGenAI | null, task: DesktopTaskRecord): Pr
           activeWindow: snapshot?.activeWindow,
           expectedWindowTitle: next.expectedWindowTitle,
         });
+        const activeBlocker = detectBlockingDialog(snapshot);
         const recovery = await runUltronRecovery({
           stepId: step.id,
           attempt,
@@ -1705,6 +1712,8 @@ async function runAgentLoop(ai: GoogleGenAI | null, task: DesktopTaskRecord): Pr
           errorMessage: lastError,
           expectedWindowTitle: next.expectedWindowTitle,
           beforeSnapshot: snapshot,
+          safeDialogButtons: activeBlocker?.autoDismissSafe ? activeBlocker.safeButtons : [],
+          isSecurityDialog: activeBlocker?.kind === 'uac_or_security',
           reObserve: async () => {
             snapshot = await ensureFreshObservation(ai, task.goal, true, true);
             return snapshot;

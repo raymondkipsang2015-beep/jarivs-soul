@@ -86,6 +86,47 @@ export function speakSystemCue(text: string): void {
   }
 }
 
+export function stopSystemSpeech(): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  try {
+    window.speechSynthesis.cancel();
+  } catch {
+    // ignore cancellation errors
+  }
+}
+
+export function speakDocumentChunks(text: string, maxChunkChars = 220): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  const normalized = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!normalized) return;
+  try {
+    window.speechSynthesis.cancel();
+    const sentences = normalized.match(/[^.!?]+[.!?]*/g) || [normalized];
+    let buffer = '';
+    const chunks: string[] = [];
+    for (const s of sentences) {
+      const piece = s.trim();
+      if (!piece) continue;
+      if ((buffer + ' ' + piece).trim().length <= maxChunkChars) {
+        buffer = (buffer + ' ' + piece).trim();
+      } else {
+        if (buffer) chunks.push(buffer);
+        buffer = piece.slice(0, maxChunkChars);
+      }
+    }
+    if (buffer) chunks.push(buffer);
+    for (const chunk of chunks.slice(0, 20)) {
+      const utter = new SpeechSynthesisUtterance(chunk);
+      utter.rate = 1.04;
+      utter.pitch = 1.0;
+      utter.volume = 0.92;
+      window.speechSynthesis.speak(utter);
+    }
+  } catch {
+    // ignore speech errors
+  }
+}
+
 export interface StandbyListenerHandle {
   stop: () => void;
 }

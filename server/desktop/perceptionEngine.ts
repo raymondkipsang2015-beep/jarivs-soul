@@ -26,6 +26,8 @@ let lastFrameHash = '';
 let latestSnapshot: PerceptionSnapshot | null = null;
 const ocrFrameCache = new Map<string, { text: string; elements: UiElementNode[] }>();
 const MAX_OCR_CACHE_ENTRIES = 6;
+const visionFrameCache = new Map<string, UiElementNode[]>();
+const MAX_VISION_CACHE_ENTRIES = 6;
 
 export function computeFrameHash(base64OrBuffer: string | Buffer): string {
   const buf = typeof base64OrBuffer === 'string'
@@ -667,15 +669,28 @@ export async function observeDesktop(
   }
 
   if (options.runVision && (ai || hasAnyAiProviderConfigured()) && !sensCheck.sensitive) {
-    const visEls = await detectVisionElementsWithGemini(
-      ai,
-      base64,
-      mimeType,
-      width,
-      height,
-      options.objective,
-    );
-    elements.push(...visEls);
+    const visKey = `${frameHash}::${(options.objective || '').slice(0, 80)}`;
+    const cachedVis = visionFrameCache.get(visKey);
+    if (cachedVis) {
+      elements.push(...cachedVis);
+    } else if (changedSincePrevious || elements.length < 4) {
+      const visEls = await detectVisionElementsWithGemini(
+        ai,
+        base64,
+        mimeType,
+        width,
+        height,
+        options.objective,
+      );
+      if (visEls.length > 0) {
+        if (visionFrameCache.size >= MAX_VISION_CACHE_ENTRIES) {
+          const oldestVisKey = visionFrameCache.keys().next().value;
+          if (oldestVisKey) visionFrameCache.delete(oldestVisKey);
+        }
+        visionFrameCache.set(visKey, visEls);
+      }
+      elements.push(...visEls);
+    }
   }
 
   const capture: ScreenCaptureMeta = {

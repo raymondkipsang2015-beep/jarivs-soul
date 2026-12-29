@@ -20,10 +20,18 @@ const __dirname = path.dirname(__filename);
 const SERVER_URL = process.env.JARVIS_SERVER_URL || 'http://127.0.0.1:3000';
 const BRIDGE_TOKEN = crypto.randomBytes(32).toString('hex');
 const EMERGENCY_SHORTCUT = 'CommandOrControl+Alt+Backspace';
+const UNFREEZE_SHORTCUT = 'CommandOrControl+Alt+Shift+U';
 
 let mainWindow = null;
 let orbWindow = null;
 let orbMenuWindow = null;
+let freezeOverlayWindows = [];
+let freezeState = {
+  frozen: false,
+  reason: '',
+  autoUnfreezeAt: null,
+};
+let freezeWatchdogTimer = null;
 let bridgeServer = null;
 let bridgePort = 0;
 let embeddedServerChild = null;
@@ -363,7 +371,13 @@ async function handleBridgeAction(method, payload = {}) {
     case 'writeClipboard':
       clipboard.writeText(String(payload.text || ''));
       return { ok: true };
+    case 'setScreenFreeze':
+      return setScreenFreezeOverlay(payload);
+    case 'getScreenFreezeStatus':
+      return { ...freezeState };
     case 'emergencyStop':
+      // Emergency stop always releases any active screen freeze overlay so the user is never locked out.
+      clearScreenFreezeOverlay('Emergency stop triggered');
       if (win32Driver.isWindowsHost()) {
         await win32Driver.releaseInputs().catch(() => undefined);
       }
@@ -711,6 +725,117 @@ function openOrbMenuWindow() {
   });
 }
 
+function escapeFreezeHtml(raw) {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function clearScreenFreezeOverlay(reason = 'Unfrozen') {
+  if (freezeWatchdogTimer) {
+    clearTimeout(freezeWatchdogTimer);
+    freezeWatchdogTimer = null;
+  }
+  for (const win of freezeOverlayWindows) {
+    if (win && !win.isDestroyed()) {
+      win.destroy();
+    }
+  }
+  freezeOverlayWindows = [];
+  freezeState = {
+    frozen: false,
+    reason,
+    autoUnfreezeAt: null,
+  };
+  broadcastToRendererWindows('jarvis:screen-freeze', { ...freezeState });
+  return { ok: true, ...freezeState };
+}
+
+function setScreenFreezeOverlay(payload = {}) {
+  const wantFreeze = Boolean(payload.frozen);
+  if (!wantFreeze) {
+    return clearScreenFreezeOverlay(String(payload.reason || 'Screen unfrozen'));
+  }
+
+  clearScreenFreezeOverlay('Replacing active overlay');
+  const reason = String(payload.reason || 'Screen frozen by Jarvis').slice(0, 180);
+  const rawSec = Number(payload.timeoutSec ?? 60);
+  const timeoutSec = Number.isFinite(rawSec) ? Math.max(5, Math.min(300, Math.round(rawSec))) : 60;
+  const autoUnfreezeAt = new Date(Date.now() + timeoutSec * 1000).toISOString();
+
+  const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+    html,body{margin:0;width:100%;height:100%;overflow:hidden;background:rgba(9,12,18,0.88);
+      color:#f1f5f9;font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:flex;
+      align-items:center;justify-content:center;user-select:none;cursor:not-allowed;}
+    .card{max-width:460px;padding:28px 34px;border:1px solid rgba(56,189,248,0.35);
+      border-radius:16px;background:rgba(15,23,42,0.92);text-align:center;box-shadow:0 24px 64px rgba(0,0,0,0.6);}
+    h1{margin:0 0 10px;font-size:20px;letter-spacing:0.04em;color:#38bdf8;}
+    p{margin:6px 0;font-size:13px;line-height:1.5;color:#cbd5e1;}
+    .hint{margin-top:14px;font-size:12px;color:#94a3b8;}
+    kbd{padding:2px 6px;border-radius:5px;border:1px solid #475569;background:#1e293b;color:#f8fafc;}
+  </style></head><body><div class="card">
+    <h1>Screen Freeze Active</h1>
+    <p>${escapeFreezeHtml(reason)}</p>
+    <p>Mouse and keyboard input to underlying windows is paused by Jarvis overlay.</p>
+    <p class="hint">Say <b>"Unfreeze screen"</b>, press <kbd>Ctrl+Alt+Shift+U</kbd>, or press emergency stop <kbd>Ctrl+Alt+Backspace</kbd>.<br/>Auto-releases in <span id="t">${timeoutSec}</span>s.</p>
+  </div><script>
+    let left=${timeoutSec};const el=document.getElementById('t');
+    setInterval(()=>{left=Math.max(0,left-1);if(el)el.textContent=String(left);},1000);
+  </script></body></html>`;
+
+  const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+  for (const d of screen.getAllDisplays()) {
+    const win = new BrowserWindow({
+      x: d.bounds.x,
+      y: d.bounds.y,
+      width: d.bounds.width,
+      height: d.bounds.height,
+      frame: false,
+      transparent: true,
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      skipTaskbar: true,
+      alwaysOnTop: true,
+      focusable: true,
+      hasShadow: false,
+      backgroundColor: '#CC090C12',
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+    win.setAlwaysOnTop(true, 'screen-saver');
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    win.loadURL(dataUrl).catch(() => undefined);
+    freezeOverlayWindows.push(win);
+  }
+
+  freezeState = {
+    frozen: true,
+    reason,
+    autoUnfreezeAt,
+  };
+  broadcastToRendererWindows('jarvis:screen-freeze', { ...freezeState });
+
+  freezeWatchdogTimer = setTimeout(() => {
+    clearScreenFreezeOverlay(`Auto-released after ${timeoutSec}s safety timeout`);
+    void fetch(`${SERVER_URL}/api/desktop/freeze`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(4000),
+      body: JSON.stringify({ frozen: false, reason: 'Electron watchdog auto-timeout' }),
+    }).catch(() => undefined);
+  }, timeoutSec * 1000);
+
+  return { ok: true, ...freezeState };
+}
+
 function registerIpcHandlers() {
   ipcMain.handle('jarvis:capabilities', () => handleBridgeAction('capabilities'));
   ipcMain.handle('jarvis:get-displays', () => handleBridgeAction('getDisplays'));
@@ -728,6 +853,8 @@ function registerIpcHandlers() {
   ipcMain.handle('jarvis:app-control', (_e, params) => handleBridgeAction('appControl', params));
   ipcMain.handle('jarvis:read-clipboard', () => handleBridgeAction('readClipboard'));
   ipcMain.handle('jarvis:write-clipboard', (_e, text) => handleBridgeAction('writeClipboard', { text }));
+  ipcMain.handle('jarvis:set-screen-freeze', (_e, params) => handleBridgeAction('setScreenFreeze', params));
+  ipcMain.handle('jarvis:get-screen-freeze-status', () => handleBridgeAction('getScreenFreezeStatus'));
   ipcMain.handle('jarvis:emergency-stop', (_e, reason) => handleBridgeAction('emergencyStop', { reason }));
 
   // --- Floating Neural AI Orb IPC Channels ---
@@ -908,6 +1035,20 @@ app.whenReady().then(async () => {
     }
   });
 
+  globalShortcut.register(UNFREEZE_SHORTCUT, async () => {
+    clearScreenFreezeOverlay(`Global unfreeze hotkey ${UNFREEZE_SHORTCUT} pressed`);
+    try {
+      await fetch(`${SERVER_URL}/api/desktop/freeze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(4000),
+        body: JSON.stringify({ frozen: false, reason: `Global hotkey ${UNFREEZE_SHORTCUT}` }),
+      });
+    } catch {
+      // Ignore if backend unavailable
+    }
+  });
+
   app.on('activate', () => {
     if (!mainWindow || mainWindow.isDestroyed()) createWindow();
     if ((!orbWindow || orbWindow.isDestroyed()) && orbSettings.enabled) createOrbWindow();
@@ -916,6 +1057,7 @@ app.whenReady().then(async () => {
 
 app.on('will-quit', () => {
   isQuitting = true;
+  clearScreenFreezeOverlay('App quitting');
   orbStreamAbort?.abort();
   globalShortcut.unregisterAll();
   win32Driver.disposeWorker();

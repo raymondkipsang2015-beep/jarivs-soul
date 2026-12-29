@@ -1,6 +1,8 @@
 export type DesktopVoiceControlAction =
   | 'emergency_stop'
   | 'reset_emergency'
+  | 'freeze_screen'
+  | 'unfreeze_screen'
   | 'approve_safe_task'
   | 'approve'
   | 'deny'
@@ -16,6 +18,7 @@ export interface VoiceControlContext {
   hasPendingApproval?: boolean;
   hasActiveTask?: boolean;
   emergencyStopped?: boolean;
+  screenFrozen?: boolean;
 }
 
 export function normalizeSpeechText(raw: string): string {
@@ -89,6 +92,11 @@ export function matchDesktopVoiceControl(
     return context.emergencyStopped === false ? null : 'reset_emergency';
   }
 
+  // 1b. Check unfreeze BEFORE freeze so "unfreeze screen" never activates freeze.
+  if (/\b(?:unfreeze screen|unfreeze display|unfreeze my screen|unlock screen|release screen)\b/.test(norm)) {
+    return context.screenFrozen === false ? null : 'unfreeze_screen';
+  }
+
   // 2. Emergency stop always takes top priority regardless of task state.
   if (
     /\b(?:emergency stop|stop everything|abort everything|abort desktop|abort task|halt desktop|freeze desktop|kill switch)\b/.test(
@@ -96,6 +104,11 @@ export function matchDesktopVoiceControl(
     )
   ) {
     return 'emergency_stop';
+  }
+
+  // 2b. Safe reversible screen-freeze overlay command (distinct from emergency stop).
+  if (/\b(?:freeze screen|freeze my screen|freeze the screen|freeze display|lock overlay)\b/.test(norm)) {
+    return 'freeze_screen';
   }
 
   // 3. Approval responses ONLY trigger when a step is genuinely awaiting user confirmation.

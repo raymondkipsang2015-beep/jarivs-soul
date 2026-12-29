@@ -2,8 +2,8 @@
 import "dotenv/config";
 import express from "express";
 import http from "http";
-import path4 from "path";
-import fs5 from "fs";
+import path7 from "path";
+import fs8 from "fs";
 import { fileURLToPath as fileURLToPath2 } from "url";
 import { WebSocketServer, WebSocket } from "ws";
 import {
@@ -135,6 +135,42 @@ function getProviderApiKey(id) {
       return (process.env.OPPER_API_KEY || "").trim();
     case "openai":
       return (process.env.OPENAI_API_KEY || "").trim();
+  }
+}
+function classifyTaskComplexity(text) {
+  const s = String(text || "").trim().toLowerCase();
+  if (!s) return "light";
+  if (/\b(refactor|debug|architect|compile|typescript|stack trace|unit test|vitest|bug|codebase|patch|implement|function|class|module|sql|regex|api route|algorithm|fix the error)\b/.test(
+    s
+  )) {
+    return "coding";
+  }
+  if (s.length > 320 || /\b(compare|analyze|plan|strategy|multi-step|research|evaluate|diagnose|explain why|step by step|pros and cons|tradeoff)\b/.test(
+    s
+  )) {
+    return "reasoning";
+  }
+  const isMultiStep = /\b(and|then|after|before|while|also)\b/.test(s);
+  if (!isMultiStep && s.length <= 65 && /^(hi|hello|hey|status|time|date|open |launch |close |pause|resume|stop|briefing|ping|thanks|ok|yes|no)\b/.test(
+    s
+  )) {
+    return "light";
+  }
+  return "standard";
+}
+function selectGeminiModelForComplexity(complexity, requestedModel) {
+  const defaultModel = "gemini-4-hydrogen";
+  if (requestedModel && requestedModel !== defaultModel) {
+    return requestedModel;
+  }
+  switch (complexity) {
+    case "light":
+      return "gemini-3.1-flash-lite";
+    case "reasoning":
+    case "coding":
+    case "standard":
+    default:
+      return requestedModel || defaultModel;
   }
 }
 function getProviderModel(id, hasImages = false, requestedGeminiModel) {
@@ -465,7 +501,7 @@ async function callGeminiProvider(ai2, req, timeoutMs) {
     throw Object.assign(new Error("401 GEMINI_API_KEY is not configured"), { statusCode: 401 });
   }
   const client = ai2 || new GoogleGenAI({ apiKey: key });
-  const preferredModel = req.model || "gemini-4-hydrogen";
+  const preferredModel = selectGeminiModelForComplexity(req.taskComplexity, req.model);
   const candidateModels = preferredModel === "gemini-3.1-flash-lite" ? ["gemini-3.1-flash-lite", "gemini-4-hydrogen"] : [preferredModel, "gemini-3.1-flash-lite"];
   let lastErr;
   for (let i = 0; i < candidateModels.length; i++) {
@@ -3001,6 +3037,12 @@ var electronBridgeClient = {
   async writeClipboard(text) {
     return callElectronBridge("writeClipboard", { text });
   },
+  async setScreenFreeze(params) {
+    return callElectronBridge("setScreenFreeze", { ...params });
+  },
+  async getScreenFreezeStatus() {
+    return callElectronBridge("getScreenFreezeStatus", {});
+  },
   async emergencyStop(reason) {
     return callElectronBridge("emergencyStop", { reason });
   }
@@ -3728,6 +3770,8 @@ var lastFrameHash = "";
 var latestSnapshot = null;
 var ocrFrameCache = /* @__PURE__ */ new Map();
 var MAX_OCR_CACHE_ENTRIES = 6;
+var visionFrameCache = /* @__PURE__ */ new Map();
+var MAX_VISION_CACHE_ENTRIES = 6;
 function computeFrameHash(base64OrBuffer) {
   const buf = typeof base64OrBuffer === "string" ? Buffer.from(base64OrBuffer.slice(0, 65536), "utf8") : base64OrBuffer;
   let hash = 2166136261;
@@ -4206,15 +4250,28 @@ async function observeDesktop(ai2, options = {}) {
     }
   }
   if (options.runVision && (ai2 || hasAnyAiProviderConfigured()) && !sensCheck.sensitive) {
-    const visEls = await detectVisionElementsWithGemini(
-      ai2,
-      base64,
-      mimeType,
-      width,
-      height,
-      options.objective
-    );
-    elements.push(...visEls);
+    const visKey = `${frameHash}::${(options.objective || "").slice(0, 80)}`;
+    const cachedVis = visionFrameCache.get(visKey);
+    if (cachedVis) {
+      elements.push(...cachedVis);
+    } else if (changedSincePrevious || elements.length < 4) {
+      const visEls = await detectVisionElementsWithGemini(
+        ai2,
+        base64,
+        mimeType,
+        width,
+        height,
+        options.objective
+      );
+      if (visEls.length > 0) {
+        if (visionFrameCache.size >= MAX_VISION_CACHE_ENTRIES) {
+          const oldestVisKey = visionFrameCache.keys().next().value;
+          if (oldestVisKey) visionFrameCache.delete(oldestVisKey);
+        }
+        visionFrameCache.set(visKey, visEls);
+      }
+      elements.push(...visEls);
+    }
   }
   const capture = {
     timestamp: (/* @__PURE__ */ new Date()).toISOString(),
@@ -4273,6 +4330,9 @@ function classifyDesktopFailure(errorMsg, context) {
   }
   if (msg.includes("404") || msg.includes("err_") || msg.includes("navigation") || msg.includes("dns")) {
     return "navigation_error";
+  }
+  if (msg.includes("quota") || msg.includes("rate limit") || msg.includes("429") || msg.includes("all configured ai providers") || msg.includes("provider")) {
+    return "network_or_timeout";
   }
   if (msg.includes("timeout") || msg.includes("network") || msg.includes("econn")) {
     return "network_or_timeout";
@@ -4336,16 +4396,37 @@ async function runUltronRecovery(params) {
         break;
       }
       case "unexpected_popup_dialog": {
+        if (params.isSecurityDialog) {
+          diagnosis = "Security/UAC/SmartScreen dialog detected.";
+          strategyApplied = "Refused automatic dismissal of security prompt. Waiting for explicit user interaction.";
+          recovered = false;
+          break;
+        }
+        const safeBtn = params.safeDialogButtons?.[0];
+        if (safeBtn && isElectronBridgeConnected()) {
+          diagnosis = `Unexpected modal dialog detected with safe button "${safeBtn.label}".`;
+          strategyApplied = `Clicked safe non-destructive button "${safeBtn.label}" at (${safeBtn.x},${safeBtn.y}) and refreshed observation.`;
+          await serializedInputQueue.enqueue(
+            `Ultron click safe dialog button "${safeBtn.label}"`,
+            () => electronBridgeClient.mouseAction({ action: "click", x: safeBtn.x, y: safeBtn.y })
+          );
+          await new Promise((r) => setTimeout(r, 200));
+          await reObserve();
+          recovered = true;
+          break;
+        }
         diagnosis = "Unexpected modal dialog intercepted foreground interaction.";
-        strategyApplied = "Captured fresh dialog snapshot; if safe, issuing Escape key or surfacing to user.";
-        if (isElectronBridgeConnected()) {
+        strategyApplied = "Captured fresh dialog snapshot; attempting safe Escape key dismissal once.";
+        if (isElectronBridgeConnected() && attempt === 1) {
           await serializedInputQueue.enqueue(
             "Ultron dismiss safe modal (Escape)",
             () => electronBridgeClient.keyboardAction({ action: "press_key", key: "escape" })
           );
+          await reObserve();
+          recovered = true;
+        } else {
+          recovered = false;
         }
-        await reObserve();
-        recovered = true;
         break;
       }
       case "element_not_found": {
@@ -6828,6 +6909,7 @@ ${snapshot.ocrTextSummary.slice(0, 2200)}` : "",
   });
   const response = await generateUnifiedContent(ai2, {
     model: "gemini-4-hydrogen",
+    taskComplexity: classifyTaskComplexity(task.goal),
     contents: { parts },
     config: {
       responseMimeType: "application/json",
@@ -7409,6 +7491,7 @@ async function runAgentLoop(ai2, task) {
           activeWindow: snapshot?.activeWindow,
           expectedWindowTitle: next.expectedWindowTitle
         });
+        const activeBlocker = detectBlockingDialog(snapshot);
         const recovery = await runUltronRecovery({
           stepId: step.id,
           attempt,
@@ -7417,6 +7500,8 @@ async function runAgentLoop(ai2, task) {
           errorMessage: lastError,
           expectedWindowTitle: next.expectedWindowTitle,
           beforeSnapshot: snapshot,
+          safeDialogButtons: activeBlocker?.autoDismissSafe ? activeBlocker.safeButtons : [],
+          isSecurityDialog: activeBlocker?.kind === "uac_or_security",
           reObserve: async () => {
             snapshot = await ensureFreshObservation(ai2, task.goal, true, true);
             return snapshot;
@@ -8113,6 +8198,855 @@ function stopProactiveMonitor() {
   }
 }
 
+// server/desktop/fileManager.ts
+import fs5 from "node:fs";
+import os2 from "node:os";
+import path4 from "node:path";
+var BLOCKED_NAME_RE = /(^\.env(\.|$)|id_rsa|id_ed25519|\.pem$|\.key$|\.pfx$|credentials\.json|secrets\.json|cookies\.sqlite|login data)/i;
+var BLOCKED_SYSTEM_PATH_RE = /(^|[\\/])(windows|system32|syswow64|program files|program files \(x86\)|programdata|recovery|boot|\.ssh|\.gnupg|\.aws|\.azure)([\\/]|$)/i;
+var MAX_READ_BYTES = 256 * 1024;
+var MAX_WRITE_BYTES = 512 * 1024;
+var MAX_FIND_RESULTS = 100;
+function getDefaultSafeFileRoots() {
+  const home = os2.homedir();
+  const candidates = [
+    process.cwd(),
+    path4.join(home, "Desktop"),
+    path4.join(home, "Documents"),
+    path4.join(home, "Downloads"),
+    path4.join(home, "Pictures"),
+    path4.join(home, "Music"),
+    path4.join(home, "Videos")
+  ];
+  const unique = /* @__PURE__ */ new Set();
+  for (const dir of candidates) {
+    const resolved = path4.resolve(dir);
+    unique.add(resolved);
+  }
+  return Array.from(unique);
+}
+function resolveSafeUserPath(rawPath, allowedRoots = getDefaultSafeFileRoots()) {
+  const input = String(rawPath || "").trim();
+  if (!input) return { ok: false, error: "File path is required." };
+  if (input.includes("\0")) return { ok: false, error: "Invalid null byte in path." };
+  const resolved = path4.resolve(input);
+  const basename = path4.basename(resolved);
+  if (BLOCKED_NAME_RE.test(basename)) {
+    return {
+      ok: false,
+      error: `Access to sensitive credential/secret file "${basename}" is blocked.`
+    };
+  }
+  if (BLOCKED_SYSTEM_PATH_RE.test(resolved)) {
+    return {
+      ok: false,
+      error: `Access to protected OS/system directory is blocked: "${resolved}".`
+    };
+  }
+  for (const root of allowedRoots) {
+    const normRoot = path4.resolve(root);
+    const rootWithSep = normRoot.endsWith(path4.sep) ? normRoot : normRoot + path4.sep;
+    if (resolved === normRoot || resolved.startsWith(rootWithSep)) {
+      return { ok: true, resolved, root: normRoot };
+    }
+  }
+  return {
+    ok: false,
+    error: `Path is outside allowed user folders (workspace, Desktop, Documents, Downloads, Pictures, Music, Videos).`
+  };
+}
+function isMutatingOp(op) {
+  return op === "create_folder" || op === "write_file" || op === "copy_path" || op === "move_path" || op === "delete_path";
+}
+function executeFileManagerOperation(input, options) {
+  const op = input.operation;
+  const roots = options?.allowedRoots || getDefaultSafeFileRoots();
+  if (isMutatingOp(op) && input.approved !== true) {
+    const labelMap = {
+      create_folder: "Creating a folder",
+      write_file: "Writing or overwriting a file",
+      copy_path: "Copying a file or folder",
+      move_path: "Moving or renaming a file or folder",
+      delete_path: "Deleting a file or folder (moves to .jarvis-trash)"
+    };
+    return {
+      ok: false,
+      operation: op,
+      requiresApproval: true,
+      safetyReason: `${labelMap[op] || "Modifying files"} requires explicit user approval.`
+    };
+  }
+  const targetCheck = resolveSafeUserPath(input.targetPath || "", roots);
+  if (!targetCheck.ok) {
+    return { ok: false, operation: op, error: targetCheck.error };
+  }
+  const target = targetCheck.resolved;
+  try {
+    switch (op) {
+      case "get_file_info": {
+        const st = fs5.statSync(target);
+        const info = {
+          name: path4.basename(target),
+          path: target,
+          isDirectory: st.isDirectory(),
+          sizeBytes: st.size,
+          modifiedAt: st.mtime.toISOString()
+        };
+        return { ok: true, operation: op, data: info };
+      }
+      case "list_directory": {
+        const entries = fs5.readdirSync(target, { withFileTypes: true }).slice(0, 200);
+        const out = [];
+        for (const ent of entries) {
+          if (BLOCKED_NAME_RE.test(ent.name)) continue;
+          const full = path4.join(target, ent.name);
+          try {
+            const st = fs5.statSync(full);
+            out.push({
+              name: ent.name,
+              path: full,
+              isDirectory: ent.isDirectory(),
+              sizeBytes: st.isDirectory() ? 0 : st.size,
+              modifiedAt: st.mtime.toISOString()
+            });
+          } catch {
+          }
+        }
+        return { ok: true, operation: op, data: { directory: target, entries: out } };
+      }
+      case "find_files": {
+        const q = String(input.query || "").trim().toLowerCase();
+        if (!q) return { ok: false, operation: op, error: "query is required for find_files." };
+        const maxDepth = Math.max(1, Math.min(6, Number(input.maxDepth ?? 4)));
+        const matches = [];
+        const skipDirs = /* @__PURE__ */ new Set(["node_modules", ".git", "dist", "dist-server"]);
+        const walk = (dir, depth) => {
+          if (depth > maxDepth || matches.length >= MAX_FIND_RESULTS) return;
+          let ents = [];
+          try {
+            ents = fs5.readdirSync(dir, { withFileTypes: true });
+          } catch {
+            return;
+          }
+          for (const ent of ents) {
+            if (matches.length >= MAX_FIND_RESULTS) break;
+            if (BLOCKED_NAME_RE.test(ent.name)) continue;
+            if (ent.isDirectory() && skipDirs.has(ent.name)) continue;
+            const full = path4.join(dir, ent.name);
+            if (ent.name.toLowerCase().includes(q)) {
+              try {
+                const st = fs5.statSync(full);
+                matches.push({
+                  name: ent.name,
+                  path: full,
+                  isDirectory: ent.isDirectory(),
+                  sizeBytes: st.isDirectory() ? 0 : st.size,
+                  modifiedAt: st.mtime.toISOString()
+                });
+              } catch {
+              }
+            }
+            if (ent.isDirectory()) walk(full, depth + 1);
+          }
+        };
+        walk(target, 0);
+        return { ok: true, operation: op, data: { root: target, query: q, matches } };
+      }
+      case "read_text_file": {
+        const st = fs5.statSync(target);
+        if (st.isDirectory()) return { ok: false, operation: op, error: "Path is a directory, not a file." };
+        if (st.size > MAX_READ_BYTES) {
+          return {
+            ok: false,
+            operation: op,
+            error: `File exceeds ${MAX_READ_BYTES / 1024} KB safe read limit.`
+          };
+        }
+        const content = fs5.readFileSync(target, "utf8");
+        return { ok: true, operation: op, data: { path: target, sizeBytes: st.size, content } };
+      }
+      case "create_folder": {
+        fs5.mkdirSync(target, { recursive: true });
+        return { ok: true, operation: op, data: { created: target } };
+      }
+      case "write_file": {
+        const content = String(input.content ?? "");
+        if (Buffer.byteLength(content, "utf8") > MAX_WRITE_BYTES) {
+          return {
+            ok: false,
+            operation: op,
+            error: `Content exceeds ${MAX_WRITE_BYTES / 1024} KB safe write limit.`
+          };
+        }
+        fs5.mkdirSync(path4.dirname(target), { recursive: true });
+        fs5.writeFileSync(target, content, "utf8");
+        return {
+          ok: true,
+          operation: op,
+          data: { path: target, bytesWritten: Buffer.byteLength(content, "utf8") }
+        };
+      }
+      case "copy_path": {
+        const dstCheck = resolveSafeUserPath(input.destinationPath || "", roots);
+        if (!dstCheck.ok) return { ok: false, operation: op, error: dstCheck.error };
+        fs5.mkdirSync(path4.dirname(dstCheck.resolved), { recursive: true });
+        fs5.cpSync(target, dstCheck.resolved, { recursive: true });
+        return { ok: true, operation: op, data: { from: target, to: dstCheck.resolved } };
+      }
+      case "move_path": {
+        const dstCheck = resolveSafeUserPath(input.destinationPath || "", roots);
+        if (!dstCheck.ok) return { ok: false, operation: op, error: dstCheck.error };
+        fs5.mkdirSync(path4.dirname(dstCheck.resolved), { recursive: true });
+        fs5.renameSync(target, dstCheck.resolved);
+        return { ok: true, operation: op, data: { from: target, to: dstCheck.resolved } };
+      }
+      case "delete_path": {
+        const trashDir = path4.join(targetCheck.root, ".jarvis-trash");
+        fs5.mkdirSync(trashDir, { recursive: true });
+        const trashTarget = path4.join(trashDir, `${Date.now()}_${path4.basename(target)}`);
+        fs5.renameSync(target, trashTarget);
+        return {
+          ok: true,
+          operation: op,
+          data: { movedToTrash: trashTarget, originalPath: target }
+        };
+      }
+      default:
+        return { ok: false, operation: op, error: `Unsupported file operation: ${String(op)}` };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      operation: op,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+}
+
+// server/workspaceCoder.ts
+import { execFile as execFile2 } from "node:child_process";
+import fs6 from "node:fs";
+import path5 from "node:path";
+import { promisify as promisify2 } from "node:util";
+var execFileAsync2 = promisify2(execFile2);
+var SKIP_DIRS = /* @__PURE__ */ new Set(["node_modules", ".git", "dist", "dist-server", ".backups", ".jarvis-trash"]);
+var BLOCKED_FILE_RE = /(^\.env(\.|$)|id_rsa|id_ed25519|\.pem$|\.key$|credentials\.json|secrets\.json)/i;
+var MAX_TREE_ENTRIES = 250;
+var MAX_MULTI_READ_FILES = 8;
+var MAX_FILE_READ_BYTES = 128 * 1024;
+var MAX_TOTAL_READ_BYTES = 384 * 1024;
+var MAX_SEARCH_HITS = 60;
+var ALLOWED_CHECK_SCRIPTS = /* @__PURE__ */ new Set(["test", "lint", "build"]);
+function resolveProjectFilePath(relativeOrAbsPath, projectRoot = process.cwd()) {
+  const input = String(relativeOrAbsPath || "").trim();
+  if (!input) return { ok: false, error: "File path is required." };
+  if (input.includes("\0")) return { ok: false, error: "Invalid null byte in path." };
+  const rootResolved = path5.resolve(projectRoot);
+  const rootWithSep = rootResolved.endsWith(path5.sep) ? rootResolved : rootResolved + path5.sep;
+  const resolved = path5.resolve(rootResolved, input);
+  if (resolved !== rootResolved && !resolved.startsWith(rootWithSep)) {
+    return { ok: false, error: "Path escapes project workspace root." };
+  }
+  const rel = path5.relative(rootResolved, resolved);
+  const parts = rel.split(path5.sep).filter(Boolean);
+  if (parts.some((p) => p === ".git" || p === "node_modules")) {
+    return { ok: false, error: "Access to .git or node_modules is blocked." };
+  }
+  if (BLOCKED_FILE_RE.test(path5.basename(resolved))) {
+    return { ok: false, error: "Access to sensitive secret or .env files is blocked." };
+  }
+  return { ok: true, resolved, relative: rel || "." };
+}
+function inspectProjectTree(options) {
+  const root = path5.resolve(options?.projectRoot || process.cwd());
+  const maxDepth = Math.max(1, Math.min(5, Number(options?.maxDepth ?? 3)));
+  const entries = [];
+  let truncated = false;
+  const walk = (dir, depth) => {
+    if (depth > maxDepth || entries.length >= MAX_TREE_ENTRIES) {
+      if (entries.length >= MAX_TREE_ENTRIES) truncated = true;
+      return;
+    }
+    let list = [];
+    try {
+      list = fs6.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return;
+    }
+    for (const ent of list) {
+      if (entries.length >= MAX_TREE_ENTRIES) {
+        truncated = true;
+        break;
+      }
+      if (ent.isDirectory() && SKIP_DIRS.has(ent.name)) continue;
+      if (BLOCKED_FILE_RE.test(ent.name)) continue;
+      const full = path5.join(dir, ent.name);
+      const rel = path5.relative(root, full).replace(/\\/g, "/");
+      if (ent.isDirectory()) {
+        entries.push({ path: rel, type: "dir" });
+        walk(full, depth + 1);
+      } else {
+        try {
+          const st = fs6.statSync(full);
+          entries.push({ path: rel, type: "file", sizeBytes: st.size });
+        } catch {
+          entries.push({ path: rel, type: "file" });
+        }
+      }
+    }
+  };
+  walk(root, 0);
+  return { root, entries, truncated };
+}
+function readProjectFiles(paths, projectRoot = process.cwd()) {
+  const limited = (Array.isArray(paths) ? paths : []).slice(0, MAX_MULTI_READ_FILES);
+  const out = [];
+  let totalRead = 0;
+  for (const p of limited) {
+    const check = resolveProjectFilePath(p, projectRoot);
+    if (!check.ok) {
+      out.push({ path: String(p), error: check.error });
+      continue;
+    }
+    try {
+      const st = fs6.statSync(check.resolved);
+      if (st.isDirectory()) {
+        out.push({ path: check.relative, error: "Path is a directory." });
+        continue;
+      }
+      if (st.size > MAX_FILE_READ_BYTES || totalRead + st.size > MAX_TOTAL_READ_BYTES) {
+        out.push({ path: check.relative, error: "File exceeds safe read budget." });
+        continue;
+      }
+      const content = fs6.readFileSync(check.resolved, "utf8");
+      totalRead += st.size;
+      out.push({ path: check.relative.replace(/\\/g, "/"), content, sizeBytes: st.size });
+    } catch (err) {
+      out.push({ path: check.relative, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  return { files: out };
+}
+function searchProjectCode(query, options) {
+  const q = String(query || "").trim();
+  if (!q) return { query: "", hits: [] };
+  const root = path5.resolve(options?.projectRoot || process.cwd());
+  const caseSensitive = Boolean(options?.caseSensitive);
+  const needle = caseSensitive ? q : q.toLowerCase();
+  const maxHits = Math.max(1, Math.min(MAX_SEARCH_HITS, Number(options?.maxHits ?? 40)));
+  const hits = [];
+  const textExt = /* @__PURE__ */ new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json", ".md", ".css", ".html"]);
+  const walk = (dir) => {
+    if (hits.length >= maxHits) return;
+    let ents = [];
+    try {
+      ents = fs6.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of ents) {
+      if (hits.length >= maxHits) break;
+      if (ent.isDirectory() && SKIP_DIRS.has(ent.name)) continue;
+      if (BLOCKED_FILE_RE.test(ent.name)) continue;
+      const full = path5.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!textExt.has(path5.extname(ent.name).toLowerCase())) continue;
+      try {
+        const st = fs6.statSync(full);
+        if (st.size > 256 * 1024) continue;
+        const lines = fs6.readFileSync(full, "utf8").split(/\r?\n/);
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          const hay = caseSensitive ? line : line.toLowerCase();
+          if (hay.includes(needle)) {
+            hits.push({
+              path: path5.relative(root, full).replace(/\\/g, "/"),
+              line: i + 1,
+              text: line.trim().slice(0, 180)
+            });
+            if (hits.length >= maxHits) break;
+          }
+        }
+      } catch {
+      }
+    }
+  };
+  walk(root);
+  return { query: q, hits };
+}
+function editProjectFileWithBackup(input, projectRoot = process.cwd()) {
+  if (input.approved !== true) {
+    return {
+      ok: false,
+      requiresApproval: true,
+      safetyReason: "Modifying project source files requires explicit user approval."
+    };
+  }
+  const check = resolveProjectFilePath(input.filePath, projectRoot);
+  if (!check.ok) {
+    return { ok: false, error: check.error };
+  }
+  const newContent = String(input.content ?? "");
+  if (Buffer.byteLength(newContent, "utf8") > 512 * 1024) {
+    return { ok: false, error: "Edited file content exceeds 512 KB limit." };
+  }
+  try {
+    let backupPath = null;
+    if (fs6.existsSync(check.resolved)) {
+      const backupDir = path5.join(path5.resolve(projectRoot), ".backups", "coder");
+      fs6.mkdirSync(backupDir, { recursive: true });
+      const safeName = check.relative.replace(/[\\/]/g, "__");
+      backupPath = path5.join(backupDir, `${Date.now()}_${safeName}`);
+      fs6.copyFileSync(check.resolved, backupPath);
+    }
+    fs6.mkdirSync(path5.dirname(check.resolved), { recursive: true });
+    fs6.writeFileSync(check.resolved, newContent, "utf8");
+    return {
+      ok: true,
+      path: check.relative.replace(/\\/g, "/"),
+      backupPath
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+async function runProjectCheck(kind, projectRoot = process.cwd()) {
+  if (!ALLOWED_CHECK_SCRIPTS.has(kind)) {
+    return {
+      ok: false,
+      kind,
+      durationMs: 0,
+      stdout: "",
+      stderr: "",
+      error: `Script "${String(kind)}" is not in the allowlist (test, lint, build).`
+    };
+  }
+  const t0 = Date.now();
+  const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+  const args = kind === "test" ? ["test"] : ["run", kind];
+  try {
+    const { stdout, stderr } = await execFileAsync2(npmCmd, args, {
+      cwd: path5.resolve(projectRoot),
+      timeout: 6e4,
+      maxBuffer: 8 * 1024 * 1024
+    });
+    return {
+      ok: true,
+      kind,
+      durationMs: Date.now() - t0,
+      stdout: stdout.slice(-4e3),
+      stderr: stderr.slice(-2e3)
+    };
+  } catch (err) {
+    const e = err;
+    return {
+      ok: false,
+      kind,
+      durationMs: Date.now() - t0,
+      stdout: String(e.stdout || "").slice(-4e3),
+      stderr: String(e.stderr || e.message || "").slice(-3e3),
+      error: e.message
+    };
+  }
+}
+
+// server/desktop/screenFreeze.ts
+var DEFAULT_TIMEOUT_SEC = 60;
+var MIN_TIMEOUT_SEC = 5;
+var MAX_TIMEOUT_SEC = 300;
+var MAX_HISTORY = 20;
+var SCREEN_UNFREEZE_HOTKEY = "CommandOrControl+Alt+Shift+U";
+var frozen = false;
+var currentReason = "";
+var currentMode = "state_only_no_electron";
+var frozenAt = null;
+var autoUnfreezeAt = null;
+var currentTimeoutSec = DEFAULT_TIMEOUT_SEC;
+var watchdogTimer = null;
+var history = [];
+function pushHistory(evt) {
+  history = [evt, ...history].slice(0, MAX_HISTORY);
+}
+function clearWatchdog() {
+  if (watchdogTimer) {
+    clearTimeout(watchdogTimer);
+    watchdogTimer = null;
+  }
+}
+function getScreenFreezeStatus() {
+  const mode = isElectronBridgeConnected() ? "electron_overlay" : "state_only_no_electron";
+  return {
+    frozen,
+    mode: frozen ? currentMode : mode,
+    reason: currentReason,
+    frozenAt,
+    autoUnfreezeAt,
+    timeoutSec: currentTimeoutSec,
+    unfreezeHotkey: SCREEN_UNFREEZE_HOTKEY,
+    blocksPhysicalInput: frozen && currentMode === "electron_overlay",
+    preservesJarvisControlChannel: true,
+    history
+  };
+}
+async function freezeScreenState(options) {
+  const reason = String(options?.reason || "Voice command: Freeze screen overlay").trim().slice(0, 200);
+  const rawTimeout = Number(options?.timeoutSec ?? DEFAULT_TIMEOUT_SEC);
+  const timeoutSec = Number.isFinite(rawTimeout) ? Math.max(MIN_TIMEOUT_SEC, Math.min(MAX_TIMEOUT_SEC, Math.round(rawTimeout))) : DEFAULT_TIMEOUT_SEC;
+  clearWatchdog();
+  const connected = isElectronBridgeConnected();
+  let mode = connected ? "electron_overlay" : "state_only_no_electron";
+  if (connected) {
+    try {
+      await electronBridgeClient.setScreenFreeze({
+        frozen: true,
+        reason,
+        timeoutSec
+      });
+    } catch {
+      mode = "state_only_no_electron";
+    }
+  }
+  const now = Date.now();
+  frozen = true;
+  currentMode = mode;
+  currentReason = reason;
+  currentTimeoutSec = timeoutSec;
+  frozenAt = new Date(now).toISOString();
+  autoUnfreezeAt = new Date(now + timeoutSec * 1e3).toISOString();
+  pushHistory({
+    type: "freeze",
+    reason,
+    mode,
+    timestamp: frozenAt
+  });
+  watchdogTimer = setTimeout(() => {
+    void unfreezeScreenState({
+      reason: `Automatic safety timeout after ${timeoutSec}s`,
+      eventType: "auto_timeout"
+    });
+  }, timeoutSec * 1e3);
+  if (typeof watchdogTimer.unref === "function") {
+    watchdogTimer.unref();
+  }
+  const note = mode === "electron_overlay" ? `Safe Electron freeze overlay activated (auto-unfreezes in ${timeoutSec}s or via ${SCREEN_UNFREEZE_HOTKEY} / "unfreeze screen"). Jarvis control channel stays active.` : `Freeze state recorded in server only \u2014 no Windows Electron desktop shell is attached in this session, so the physical screen was not blocked.`;
+  return { ok: true, status: getScreenFreezeStatus(), note };
+}
+async function unfreezeScreenState(options) {
+  const reason = String(options?.reason || "Screen unfrozen").trim().slice(0, 200);
+  const eventType = options?.eventType || "unfreeze";
+  const wasFrozen = frozen;
+  const previousMode = currentMode;
+  clearWatchdog();
+  if (isElectronBridgeConnected()) {
+    try {
+      await electronBridgeClient.setScreenFreeze({
+        frozen: false,
+        reason
+      });
+    } catch {
+    }
+  }
+  frozen = false;
+  currentReason = "";
+  frozenAt = null;
+  autoUnfreezeAt = null;
+  if (wasFrozen || eventType !== "unfreeze") {
+    pushHistory({
+      type: eventType,
+      reason,
+      mode: previousMode,
+      timestamp: (/* @__PURE__ */ new Date()).toISOString()
+    });
+  }
+  return {
+    ok: true,
+    status: getScreenFreezeStatus(),
+    note: wasFrozen ? `Screen unfrozen (${reason}).` : "Screen was already unfrozen and responsive."
+  };
+}
+
+// server/desktop/voicePcActions.ts
+import fs7 from "node:fs";
+import path6 from "node:path";
+var SUPPORTED_TEXT_EXTENSIONS = /* @__PURE__ */ new Set([
+  ".txt",
+  ".md",
+  ".markdown",
+  ".json",
+  ".csv",
+  ".tsv",
+  ".log",
+  ".yaml",
+  ".yml",
+  ".xml",
+  ".html",
+  ".htm",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".py",
+  ".ps1",
+  ".sh",
+  ".css",
+  ".sql",
+  ".ini",
+  ".cfg"
+]);
+var PROTECTED_PROCESS_PATTERNS = [
+  /^jarvis/i,
+  /^electron$/i,
+  /^explorer$/i,
+  /^dwm$/i,
+  /^taskmgr$/i,
+  /^shellexperiencehost$/i,
+  /^startmenuexperiencehost$/i,
+  /^searchhost$/i,
+  /^searchapp$/i,
+  /^textinputhost$/i,
+  /^systemsettings$/i,
+  /^applicationframehost$/i,
+  /^csrss$/i,
+  /^winlogon$/i
+];
+var PROTECTED_TITLE_PATTERNS = [
+  /jarvis-soul/i,
+  /program manager/i,
+  /task switching/i,
+  /windows security/i
+];
+function readDocumentFast(filePath, options) {
+  const t0 = Date.now();
+  const roots = options?.allowedRoots || getDefaultSafeFileRoots();
+  const check = resolveSafeUserPath(filePath, roots);
+  if (!check.ok) {
+    return { ok: false, durationMs: Date.now() - t0, error: check.error };
+  }
+  try {
+    const st = fs7.statSync(check.resolved);
+    if (st.isDirectory()) {
+      return { ok: false, durationMs: Date.now() - t0, error: "Target path is a directory, not a document." };
+    }
+    if (st.size > 2 * 1024 * 1024) {
+      return { ok: false, durationMs: Date.now() - t0, error: "Document exceeds the 2 MB fast-read limit." };
+    }
+    const ext = path6.extname(check.resolved).toLowerCase();
+    if (ext && !SUPPORTED_TEXT_EXTENSIONS.has(ext)) {
+      return {
+        ok: false,
+        extension: ext,
+        durationMs: Date.now() - t0,
+        error: `Fast direct reading supports text/code/markdown/CSV/JSON files (${ext} requires opening the app or OCR).`
+      };
+    }
+    const raw = fs7.readFileSync(check.resolved, "utf8");
+    const maxChars = Math.max(200, Math.min(2e4, Number(options?.maxChars ?? 6e3)));
+    const truncated = raw.length > maxChars;
+    const content = truncated ? raw.slice(0, maxChars) : raw;
+    const words = raw.trim() ? raw.trim().split(/\s+/).length : 0;
+    const speechSummary = content.replace(/\s+/g, " ").trim().slice(0, 1200);
+    return {
+      ok: true,
+      path: check.resolved,
+      extension: ext || ".txt",
+      sizeBytes: st.size,
+      wordCount: words,
+      truncated,
+      content,
+      speechSummary,
+      durationMs: Date.now() - t0
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      durationMs: Date.now() - t0,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+}
+async function findAndOpenProjectFolder(query, options) {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) {
+    return {
+      ok: false,
+      query: "",
+      matches: [],
+      selectedPath: null,
+      opened: false,
+      note: "A project or folder name is required.",
+      error: "query is required."
+    };
+  }
+  const roots = options?.allowedRoots || getDefaultSafeFileRoots();
+  const maxDepth = Math.max(1, Math.min(4, Number(options?.maxDepth ?? 3)));
+  const skip = /* @__PURE__ */ new Set(["node_modules", ".git", "dist", "dist-server", ".backups", ".jarvis-trash"]);
+  const tokens = q.split(/\s+/).filter(Boolean);
+  const matches = [];
+  const seen = /* @__PURE__ */ new Set();
+  const scoreName = (name) => {
+    const low = name.toLowerCase();
+    if (low === q) return 100;
+    if (low.startsWith(q)) return 80;
+    if (low.includes(q)) return 65;
+    let tokenHits = 0;
+    for (const tok of tokens) {
+      if (low.includes(tok)) tokenHits += 1;
+    }
+    return tokenHits > 0 ? Math.round(tokenHits / tokens.length * 50) : 0;
+  };
+  const walk = (dir, depth) => {
+    if (depth > maxDepth || matches.length >= 40) return;
+    let ents = [];
+    try {
+      ents = fs7.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of ents) {
+      if (!ent.isDirectory() || skip.has(ent.name) || ent.name.startsWith(".")) continue;
+      const full = path6.join(dir, ent.name);
+      if (seen.has(full)) continue;
+      const sc = scoreName(ent.name);
+      if (sc > 0) {
+        seen.add(full);
+        matches.push({ name: ent.name, path: full, score: sc });
+      }
+      walk(full, depth + 1);
+    }
+  };
+  for (const root of roots) {
+    if (fs7.existsSync(root)) {
+      const baseScore = scoreName(path6.basename(root));
+      if (baseScore > 0 && !seen.has(root)) {
+        seen.add(root);
+        matches.push({ name: path6.basename(root), path: root, score: baseScore });
+      }
+      walk(root, 1);
+    }
+  }
+  matches.sort((a, b) => b.score - a.score || a.path.length - b.path.length);
+  const top = matches.slice(0, 10);
+  const selected = top[0]?.path || null;
+  if (!selected) {
+    return {
+      ok: true,
+      query: q,
+      matches: [],
+      selectedPath: null,
+      opened: false,
+      note: `No folder matching "${query}" was found in allowed user directories.`
+    };
+  }
+  const shouldOpen = options?.open !== false;
+  if (shouldOpen && isElectronBridgeConnected()) {
+    try {
+      await electronBridgeClient.appControl({
+        action: "launch_app",
+        target: selected
+      });
+      return {
+        ok: true,
+        query: q,
+        matches: top,
+        selectedPath: selected,
+        opened: true,
+        note: `Found and opened "${selected}" in File Explorer.`
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        query: q,
+        matches: top,
+        selectedPath: selected,
+        opened: false,
+        note: `Found "${selected}" but could not open File Explorer.`,
+        error: err instanceof Error ? err.message : String(err)
+      };
+    }
+  }
+  return {
+    ok: true,
+    query: q,
+    matches: top,
+    selectedPath: selected,
+    opened: false,
+    note: shouldOpen ? `Found "${selected}". Connect the Windows Electron shell to open it automatically in File Explorer.` : `Found "${selected}".`
+  };
+}
+function planCloseUnnecessaryWindows(windows, options) {
+  const keepNeedles = (options?.keepTitles || []).map((k) => String(k || "").trim().toLowerCase()).filter(Boolean);
+  const keep = [];
+  const candidates = [];
+  for (const w of windows) {
+    const title = String(w.title || "").trim();
+    const proc = String(w.processName || "").trim();
+    const lowTitle = title.toLowerCase();
+    if (!title) {
+      keep.push(w);
+      continue;
+    }
+    const isProtectedProc = PROTECTED_PROCESS_PATTERNS.some((re) => re.test(proc));
+    const isProtectedTitle = PROTECTED_TITLE_PATTERNS.some((re) => re.test(title));
+    const matchesKeep = keepNeedles.some((needle) => lowTitle.includes(needle) || proc.toLowerCase().includes(needle));
+    if (isProtectedProc || isProtectedTitle || matchesKeep) {
+      keep.push(w);
+    } else {
+      candidates.push(w);
+    }
+  }
+  return { keep, candidates };
+}
+async function executeCloseUnnecessaryWindows(options) {
+  const mode = options?.mode === "close" ? "close" : "minimize";
+  if (!isElectronBridgeConnected()) {
+    return {
+      ok: false,
+      mode,
+      keptCount: 0,
+      candidateTitles: [],
+      actedTitles: [],
+      error: "Windows Electron desktop shell is not connected \u2014 cannot inspect or manage open windows."
+    };
+  }
+  const windows = await electronBridgeClient.listWindows();
+  const plan = planCloseUnnecessaryWindows(windows, { keepTitles: options?.keepTitles });
+  const candidateTitles = plan.candidates.map((w) => w.title);
+  if (mode === "close" && options?.approved !== true && plan.candidates.length > 0) {
+    return {
+      ok: false,
+      mode,
+      requiresApproval: true,
+      safetyReason: `Closing ${plan.candidates.length} window(s) (${candidateTitles.slice(0, 4).join(", ")}) requires explicit approval so unsaved work is protected.`,
+      keptCount: plan.keep.length,
+      candidateTitles,
+      actedTitles: []
+    };
+  }
+  const actedTitles = [];
+  for (const w of plan.candidates) {
+    try {
+      await electronBridgeClient.appControl({
+        action: mode === "close" ? "close_window" : "minimize_window",
+        target: w.title
+      });
+      actedTitles.push(w.title);
+    } catch {
+    }
+  }
+  return {
+    ok: true,
+    mode,
+    keptCount: plan.keep.length,
+    candidateTitles,
+    actedTitles
+  };
+}
+
 // server/httpHardening.ts
 function securityHeadersMiddleware(_req, res, next) {
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -8159,10 +9093,16 @@ function matchDesktopVoiceControl(rawTranscript, context = {}) {
   if (/\b(?:reset emergency stop|clear emergency stop|unlock desktop|reset safety stop)\b/.test(norm)) {
     return context.emergencyStopped === false ? null : "reset_emergency";
   }
+  if (/\b(?:unfreeze screen|unfreeze display|unfreeze my screen|unlock screen|release screen)\b/.test(norm)) {
+    return context.screenFrozen === false ? null : "unfreeze_screen";
+  }
   if (/\b(?:emergency stop|stop everything|abort everything|abort desktop|abort task|halt desktop|freeze desktop|kill switch)\b/.test(
     norm
   )) {
     return "emergency_stop";
+  }
+  if (/\b(?:freeze screen|freeze my screen|freeze the screen|freeze display|lock overlay)\b/.test(norm)) {
+    return "freeze_screen";
   }
   if (context.hasPendingApproval) {
     if (/\b(?:do not|dont|never|cannot|cant)\s+(?:approve|allow|confirm|proceed|run|do it)\b/.test(norm) || /\b(?:deny|reject|decline|refuse|disapprove|cancel|cancel action|cancel step|skip it|stop that|no stop|no cancel)\b/.test(
@@ -8196,7 +9136,7 @@ function describeApprovalForSpeech(summary) {
 
 // server.ts
 var __filename2 = fileURLToPath2(import.meta.url);
-var __dirname2 = path4.dirname(__filename2);
+var __dirname2 = path7.dirname(__filename2);
 process.on("unhandledRejection", (reason) => {
   console.error("Handled unhandledRejection in server:", reason);
 });
@@ -8517,6 +9457,55 @@ var generateBriefingDecl = {
     }
   }
 };
+var manageFilesDecl = {
+  name: "manage_files",
+  description: "Inspect, find, read, create, copy, move, or safely delete files inside allowed user folders (workspace, Desktop, Documents, Downloads, Pictures, Music, Videos). Read-only actions execute immediately; modifying or deleting files requires explicit user approval.",
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      operation: {
+        type: Type5.STRING,
+        description: "One of: list_directory, find_files, read_text_file, get_file_info, create_folder, write_file, copy_path, move_path, delete_path."
+      },
+      targetPath: { type: Type5.STRING, description: "Target file or directory path." },
+      destinationPath: {
+        type: Type5.STRING,
+        description: "Destination path (required for copy_path and move_path)."
+      },
+      query: { type: Type5.STRING, description: "Search substring for find_files." },
+      content: { type: Type5.STRING, description: "UTF-8 content for write_file." },
+      maxDepth: { type: Type5.NUMBER, description: "Maximum recursion depth for find_files (1-6)." }
+    },
+    required: ["operation", "targetPath"]
+  }
+};
+var projectCoderDecl = {
+  name: "project_coder",
+  description: "Inspect project structure, read multiple source files, search code, run allowlisted checks (test, lint, build), or propose edits with automatic backup. Source file edits always require explicit user approval.",
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      action: {
+        type: Type5.STRING,
+        description: "One of: tree, read, search, check, edit."
+      },
+      paths: {
+        type: Type5.ARRAY,
+        items: { type: Type5.STRING },
+        description: "Relative paths to read (for action=read, max 8 files)."
+      },
+      filePath: { type: Type5.STRING, description: "Relative path to edit (for action=edit)." },
+      content: { type: Type5.STRING, description: "New file contents (for action=edit)." },
+      query: { type: Type5.STRING, description: "Code search substring (for action=search)." },
+      checkKind: {
+        type: Type5.STRING,
+        description: "Allowlisted npm check (for action=check): test, lint, or build."
+      },
+      maxDepth: { type: Type5.NUMBER, description: "Tree depth (for action=tree, 1-5)." }
+    },
+    required: ["action"]
+  }
+};
 var liveRunPowerShellDecl = {
   ...runPowerShellDecl,
   behavior: Behavior.NON_BLOCKING
@@ -8539,6 +9528,82 @@ var liveGetPcTelemetryDecl = {
 };
 var liveGenerateBriefingDecl = {
   ...generateBriefingDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var screenFreezeDecl = {
+  name: "screen_freeze",
+  description: 'Safely activate or release the reversible Jarvis screen-freeze overlay (distinct from emergency stop). Always includes an automatic safety timeout and can be released anytime by voice ("unfreeze screen"), hotkey, or emergency stop.',
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      frozen: { type: Type5.BOOLEAN, description: "true to freeze overlay, false to unfreeze." },
+      reason: { type: Type5.STRING, description: "Short explanation shown on the overlay." },
+      timeoutSec: { type: Type5.NUMBER, description: "Auto-unfreeze timeout in seconds (5-300, default 60)." }
+    },
+    required: ["frozen"]
+  }
+};
+var readDocumentFastDecl = {
+  name: "read_document_fast",
+  description: "Quickly read supported text, markdown, JSON, CSV, log, or code documents directly from allowed user folders without slow screenshots or OCR, returning both content and a speech-ready summary.",
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      filePath: { type: Type5.STRING, description: "Path to the document inside allowed user folders." },
+      maxChars: { type: Type5.NUMBER, description: "Maximum characters to return (200-20000)." }
+    },
+    required: ["filePath"]
+  }
+};
+var findProjectFolderDecl = {
+  name: "find_project_folder",
+  description: "Find a project or folder by name inside allowed user directories (Desktop, Documents, Downloads, workspace) and optionally open it in Windows File Explorer.",
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      query: { type: Type5.STRING, description: "Folder or project name to find." },
+      open: { type: Type5.BOOLEAN, description: "Whether to open the best match in File Explorer (default true)." }
+    },
+    required: ["query"]
+  }
+};
+var cleanupWindowsDecl = {
+  name: "cleanup_windows",
+  description: "Minimize or close unnecessary non-critical desktop windows while protecting Jarvis, Explorer, Windows shell, and specified apps. Closing windows always requires explicit user approval.",
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      mode: { type: Type5.STRING, description: "minimize (safe, instant) or close (requires approval)." },
+      keepTitles: {
+        type: Type5.ARRAY,
+        items: { type: Type5.STRING },
+        description: "Window titles or process names to keep open."
+      }
+    }
+  }
+};
+var liveManageFilesDecl = {
+  ...manageFilesDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var liveProjectCoderDecl = {
+  ...projectCoderDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var liveScreenFreezeDecl = {
+  ...screenFreezeDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var liveReadDocumentFastDecl = {
+  ...readDocumentFastDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var liveFindProjectFolderDecl = {
+  ...findProjectFolderDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var liveCleanupWindowsDecl = {
+  ...cleanupWindowsDecl,
   behavior: Behavior.NON_BLOCKING
 };
 async function executeSandboxedTool(code, args, skillName) {
@@ -8795,6 +9860,7 @@ function buildSystemInstruction(ctx) {
 async function generateChatWithFallback(req) {
   return generateUnifiedContent(ai, {
     model: req.model || "gemini-4-hydrogen",
+    taskComplexity: req.taskComplexity,
     contents: req.contents,
     config: req.config
   });
@@ -8860,7 +9926,7 @@ async function startServer() {
       }
       const {
         message,
-        history = [],
+        history: history2 = [],
         soulContext,
         imageBase64,
         imageMimeType
@@ -8878,7 +9944,7 @@ async function startServer() {
       });
       const systemInstruction = buildSystemInstruction(soulContext);
       const contents = [];
-      const safeHistory = Array.isArray(history) ? history : [];
+      const safeHistory = Array.isArray(history2) ? history2 : [];
       for (const turn of safeHistory.slice(-14)) {
         if (!turn || typeof turn.content !== "string" || !turn.content.trim()) continue;
         contents.push({
@@ -8942,16 +10008,24 @@ async function startServer() {
             searchInBrowserDecl,
             getPcTelemetryDecl,
             generateBriefingDecl,
+            manageFilesDecl,
+            projectCoderDecl,
+            screenFreezeDecl,
+            readDocumentFastDecl,
+            findProjectFolderDecl,
+            cleanupWindowsDecl,
             ...dynamicDeclarations
           ]
         }
       ];
+      const requestComplexity = classifyTaskComplexity(safeMessage);
       const toolConfig = { includeServerSideToolInvocations: true };
       const toolActions = [];
       const executionSteps = [];
       let conversationContents = [...contents];
       let finalResponse = await generateChatWithFallback({
         model: "gemini-4-hydrogen",
+        taskComplexity: requestComplexity,
         contents: conversationContents,
         config: {
           systemInstruction,
@@ -9357,6 +10431,166 @@ async function startServer() {
                 }
               };
             }
+            if (callName === "manage_files") {
+              const op = String(args.operation || "");
+              const result = executeFileManagerOperation({
+                operation: op,
+                targetPath: typeof args.targetPath === "string" ? args.targetPath : void 0,
+                destinationPath: typeof args.destinationPath === "string" ? args.destinationPath : void 0,
+                query: typeof args.query === "string" ? args.query : void 0,
+                content: typeof args.content === "string" ? args.content : void 0,
+                maxDepth: typeof args.maxDepth === "number" ? args.maxDepth : void 0,
+                approved: false
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: "manage_files",
+                title: `File Manager: ${op || "unknown"}`,
+                status: result.ok ? "completed" : result.requiresApproval ? "awaiting_approval" : "error",
+                detail: result.requiresApproval ? result.safetyReason || "Approval required before modifying files." : result.ok ? "File operation completed." : result.error || "File operation failed.",
+                output: result
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result
+                }
+              };
+            }
+            if (callName === "project_coder") {
+              const action = String(args.action || "").trim();
+              let responsePayload;
+              if (action === "tree") {
+                responsePayload = inspectProjectTree({
+                  maxDepth: typeof args.maxDepth === "number" ? args.maxDepth : 3
+                });
+              } else if (action === "read") {
+                const paths = Array.isArray(args.paths) ? args.paths.map((p) => String(p)) : typeof args.filePath === "string" ? [args.filePath] : [];
+                responsePayload = readProjectFiles(paths);
+              } else if (action === "search") {
+                responsePayload = searchProjectCode(String(args.query || ""));
+              } else if (action === "check") {
+                const checkKind = String(args.checkKind || "test");
+                responsePayload = await runProjectCheck(checkKind);
+              } else if (action === "edit") {
+                responsePayload = editProjectFileWithBackup({
+                  filePath: String(args.filePath || ""),
+                  content: String(args.content ?? ""),
+                  approved: false
+                });
+              } else {
+                responsePayload = {
+                  ok: false,
+                  error: `Unsupported project_coder action: ${action}`
+                };
+              }
+              const needsApproval = responsePayload.requiresApproval === true;
+              const isOk = responsePayload.ok !== false && !needsApproval;
+              executionSteps.push({
+                step: stepIndex,
+                kind: "project_coder",
+                title: `Workspace Coder: ${action || "unknown"}`,
+                status: isOk ? "completed" : needsApproval ? "awaiting_approval" : "error",
+                detail: needsApproval ? String(responsePayload.safetyReason || "Approval required for code edits.") : isOk ? "Workspace coding operation completed." : String(responsePayload.error || "Workspace coding operation failed."),
+                output: responsePayload
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: responsePayload
+                }
+              };
+            }
+            if (callName === "screen_freeze") {
+              const wantFreeze = Boolean(args.frozen);
+              const result = wantFreeze ? await freezeScreenState({
+                reason: typeof args.reason === "string" ? args.reason : void 0,
+                timeoutSec: typeof args.timeoutSec === "number" ? args.timeoutSec : void 0
+              }) : await unfreezeScreenState({
+                reason: typeof args.reason === "string" ? args.reason : "Voice/chat command"
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: "screen_freeze",
+                title: wantFreeze ? "Activate Screen Freeze Overlay" : "Unfreeze Screen Overlay",
+                status: result.ok ? "completed" : "error",
+                detail: result.note,
+                output: result
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result
+                }
+              };
+            }
+            if (callName === "read_document_fast") {
+              const result = readDocumentFast(String(args.filePath || ""), {
+                maxChars: typeof args.maxChars === "number" ? args.maxChars : void 0
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: "read_document_fast",
+                title: `Fast Document Read (${result.durationMs}ms)`,
+                status: result.ok ? "completed" : "error",
+                detail: result.ok ? `Read ${result.wordCount ?? 0} words from ${result.path}` : result.error || "Could not read document.",
+                output: result
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result
+                }
+              };
+            }
+            if (callName === "find_project_folder") {
+              const result = await findAndOpenProjectFolder(String(args.query || ""), {
+                open: args.open !== false
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: "find_project_folder",
+                title: `Find Project Folder: ${String(args.query || "")}`,
+                status: result.ok ? "completed" : "error",
+                detail: result.note,
+                output: result
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result
+                }
+              };
+            }
+            if (callName === "cleanup_windows") {
+              const mode = args.mode === "close" ? "close" : "minimize";
+              const keepTitles = Array.isArray(args.keepTitles) ? args.keepTitles.map((t) => String(t)) : void 0;
+              const result = await executeCloseUnnecessaryWindows({
+                mode,
+                keepTitles,
+                approved: false
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: "cleanup_windows",
+                title: mode === "close" ? "Close Unnecessary Windows" : "Minimize Unnecessary Windows",
+                status: result.ok ? "completed" : result.requiresApproval ? "awaiting_approval" : "error",
+                detail: result.requiresApproval ? result.safetyReason || "Approval required before closing windows." : result.ok ? `${result.actedTitles.length} window(s) ${mode === "close" ? "closed" : "minimized"}.` : result.error || "Window cleanup failed.",
+                output: result
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result
+                }
+              };
+            }
             if (callName === "auto_forge_skill") {
               const goal = String(args.goal || "").trim();
               if (goal) {
@@ -9474,6 +10708,7 @@ async function startServer() {
         ];
         finalResponse = await generateChatWithFallback({
           model: "gemini-4-hydrogen",
+          taskComplexity: requestComplexity,
           contents: conversationContents,
           config: {
             systemInstruction,
@@ -10073,8 +11308,12 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
   });
   app.post("/api/desktop/emergency-stop", (req, res) => {
     const { reason } = req.body || {};
+    void unfreezeScreenState({
+      reason: reason || "Emergency stop triggered",
+      eventType: "emergency_unfreeze"
+    });
     const status = triggerGlobalEmergencyStop(reason || "Emergency Stop triggered");
-    return res.json({ ok: true, status });
+    return res.json({ ok: true, status, screenFreeze: getScreenFreezeStatus() });
   });
   app.post("/api/desktop/emergency-reset", (_req, res) => {
     const status = resetGlobalEmergencyStop();
@@ -10163,6 +11402,120 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
         error: err instanceof Error ? err.message : "Benchmark execution failed."
       });
     }
+  });
+  app.get("/api/desktop/files/roots", (_req, res) => {
+    return res.json({ roots: getDefaultSafeFileRoots() });
+  });
+  app.post("/api/desktop/files", (req, res) => {
+    const body = req.body || {};
+    if (!body.operation) {
+      return res.status(400).json({ ok: false, error: "operation is required." });
+    }
+    const result = executeFileManagerOperation({
+      operation: body.operation,
+      targetPath: body.targetPath,
+      destinationPath: body.destinationPath,
+      query: body.query,
+      content: body.content,
+      maxDepth: body.maxDepth,
+      approved: body.approved === true
+    });
+    if (result.requiresApproval) {
+      return res.status(403).json(result);
+    }
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+  app.post("/api/coder/tree", (req, res) => {
+    const body = req.body || {};
+    return res.json(inspectProjectTree({ maxDepth: body.maxDepth }));
+  });
+  app.post("/api/coder/read", (req, res) => {
+    const body = req.body || {};
+    if (!Array.isArray(body.paths)) {
+      return res.status(400).json({ error: "paths array is required." });
+    }
+    return res.json(readProjectFiles(body.paths.map((p) => String(p))));
+  });
+  app.post("/api/coder/search", (req, res) => {
+    const body = req.body || {};
+    if (!body.query || !String(body.query).trim()) {
+      return res.status(400).json({ error: "query is required." });
+    }
+    return res.json(
+      searchProjectCode(String(body.query), {
+        caseSensitive: Boolean(body.caseSensitive),
+        maxHits: body.maxHits
+      })
+    );
+  });
+  app.post("/api/coder/edit", (req, res) => {
+    const body = req.body || {};
+    if (!body.filePath) {
+      return res.status(400).json({ ok: false, error: "filePath is required." });
+    }
+    const result = editProjectFileWithBackup({
+      filePath: String(body.filePath),
+      content: String(body.content ?? ""),
+      approved: body.approved === true
+    });
+    if (result.requiresApproval) {
+      return res.status(403).json(result);
+    }
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+  app.post("/api/coder/check", async (req, res) => {
+    const body = req.body || {};
+    const kind = String(body.kind || "");
+    if (kind !== "test" && kind !== "lint" && kind !== "build") {
+      return res.status(400).json({
+        ok: false,
+        error: "kind must be one of: test, lint, build."
+      });
+    }
+    const result = await runProjectCheck(kind);
+    return res.status(result.ok ? 200 : 500).json(result);
+  });
+  app.get("/api/desktop/freeze", (_req, res) => {
+    return res.json({ ok: true, status: getScreenFreezeStatus() });
+  });
+  app.post("/api/desktop/freeze", async (req, res) => {
+    const body = req.body || {};
+    if (typeof body.frozen !== "boolean") {
+      return res.status(400).json({ ok: false, error: "frozen boolean is required." });
+    }
+    const result = body.frozen ? await freezeScreenState({ reason: body.reason, timeoutSec: body.timeoutSec }) : await unfreezeScreenState({ reason: body.reason });
+    return res.json(result);
+  });
+  app.post("/api/desktop/document/read", (req, res) => {
+    const body = req.body || {};
+    if (!body.filePath) {
+      return res.status(400).json({ ok: false, error: "filePath is required." });
+    }
+    const result = readDocumentFast(String(body.filePath), { maxChars: body.maxChars });
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+  app.post("/api/desktop/project/find-open", async (req, res) => {
+    const body = req.body || {};
+    if (!body.query || !String(body.query).trim()) {
+      return res.status(400).json({ ok: false, error: "query is required." });
+    }
+    const result = await findAndOpenProjectFolder(String(body.query), {
+      open: body.open !== false,
+      maxDepth: body.maxDepth
+    });
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+  app.post("/api/desktop/windows/cleanup", async (req, res) => {
+    const body = req.body || {};
+    const result = await executeCloseUnnecessaryWindows({
+      mode: body.mode === "close" ? "close" : "minimize",
+      keepTitles: Array.isArray(body.keepTitles) ? body.keepTitles.map((t) => String(t)) : void 0,
+      approved: body.approved === true
+    });
+    if (result.requiresApproval) {
+      return res.status(403).json(result);
+    }
+    return res.status(result.ok ? 200 : 400).json(result);
   });
   app.get("/api/proactive/status", async (_req, res) => {
     try {
@@ -10481,11 +11834,11 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path4.resolve(__dirname2, "dist");
-    if (fs5.existsSync(distPath)) {
+    const distPath = path7.resolve(__dirname2, "dist");
+    if (fs8.existsSync(distPath)) {
       app.use(express.static(distPath));
       app.get("*", (_req, res) => {
-        res.sendFile(path4.join(distPath, "index.html"));
+        res.sendFile(path7.join(distPath, "index.html"));
       });
     }
   }
@@ -10576,7 +11929,8 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
       const action = matchDesktopVoiceControl(liveUtteranceBuffer, {
         hasPendingApproval,
         hasActiveTask,
-        emergencyStopped: runtime.emergencyStopped
+        emergencyStopped: runtime.emergencyStopped,
+        screenFrozen: getScreenFreezeStatus().frozen
       });
       const now = Date.now();
       const dedupeKey = `${action || ""}:${activeTask?.pendingApproval?.id || activeTask?.id || "global"}`;
@@ -10586,11 +11940,31 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
         liveUtteranceBuffer = "";
         try {
           if (action === "emergency_stop") {
+            void unfreezeScreenState({
+              reason: "Spoken emergency stop",
+              eventType: "emergency_unfreeze"
+            });
             triggerGlobalEmergencyStop("Spoken voice command: Emergency stop");
             sendJson({
               type: "voiceControl",
               action,
-              message: "Emergency stop activated. All desktop actions halted."
+              message: "Emergency stop activated. All desktop actions halted and any freeze overlay released."
+            });
+          } else if (action === "freeze_screen") {
+            void freezeScreenState({ reason: "Spoken voice command: Freeze screen" }).then((r) => {
+              sendJson({
+                type: "voiceControl",
+                action,
+                message: r.note
+              });
+            });
+          } else if (action === "unfreeze_screen") {
+            void unfreezeScreenState({ reason: "Spoken voice command: Unfreeze screen" }).then((r) => {
+              sendJson({
+                type: "voiceControl",
+                action,
+                message: r.note
+              });
             });
           } else if (action === "reset_emergency") {
             resetGlobalEmergencyStop();
@@ -10727,6 +12101,12 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
                 liveSearchInBrowserDecl,
                 liveGetPcTelemetryDecl,
                 liveGenerateBriefingDecl,
+                liveManageFilesDecl,
+                liveProjectCoderDecl,
+                liveScreenFreezeDecl,
+                liveReadDocumentFastDecl,
+                liveFindProjectFolderDecl,
+                liveCleanupWindowsDecl,
                 ...liveDynamicDecls
               ]
             }
@@ -11112,6 +12492,134 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
                           id: call.id,
                           name: callName,
                           response: briefing
+                        }
+                      ]
+                    });
+                    continue;
+                  }
+                  if (callName === "manage_files") {
+                    const op = String(callArgs.operation || "");
+                    const result = executeFileManagerOperation({
+                      operation: op,
+                      targetPath: typeof callArgs.targetPath === "string" ? callArgs.targetPath : void 0,
+                      destinationPath: typeof callArgs.destinationPath === "string" ? callArgs.destinationPath : void 0,
+                      query: typeof callArgs.query === "string" ? callArgs.query : void 0,
+                      content: typeof callArgs.content === "string" ? callArgs.content : void 0,
+                      maxDepth: typeof callArgs.maxDepth === "number" ? callArgs.maxDepth : void 0,
+                      approved: false
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result
+                        }
+                      ]
+                    });
+                    continue;
+                  }
+                  if (callName === "project_coder") {
+                    const action = String(callArgs.action || "").trim();
+                    let responsePayload;
+                    if (action === "tree") {
+                      responsePayload = inspectProjectTree({
+                        maxDepth: typeof callArgs.maxDepth === "number" ? callArgs.maxDepth : 3
+                      });
+                    } else if (action === "read") {
+                      const paths = Array.isArray(callArgs.paths) ? callArgs.paths.map((p) => String(p)) : typeof callArgs.filePath === "string" ? [callArgs.filePath] : [];
+                      responsePayload = readProjectFiles(paths);
+                    } else if (action === "search") {
+                      responsePayload = searchProjectCode(String(callArgs.query || ""));
+                    } else if (action === "check") {
+                      const checkKind = String(callArgs.checkKind || "test");
+                      responsePayload = await runProjectCheck(checkKind);
+                    } else if (action === "edit") {
+                      responsePayload = editProjectFileWithBackup({
+                        filePath: String(callArgs.filePath || ""),
+                        content: String(callArgs.content ?? ""),
+                        approved: false
+                      });
+                    } else {
+                      responsePayload = {
+                        ok: false,
+                        error: `Unsupported project_coder action: ${action}`
+                      };
+                    }
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: responsePayload
+                        }
+                      ]
+                    });
+                    continue;
+                  }
+                  if (callName === "screen_freeze") {
+                    const wantFreeze = Boolean(callArgs.frozen);
+                    const result = wantFreeze ? await freezeScreenState({
+                      reason: typeof callArgs.reason === "string" ? callArgs.reason : void 0,
+                      timeoutSec: typeof callArgs.timeoutSec === "number" ? callArgs.timeoutSec : void 0
+                    }) : await unfreezeScreenState({
+                      reason: typeof callArgs.reason === "string" ? callArgs.reason : "Live voice command"
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result
+                        }
+                      ]
+                    });
+                    continue;
+                  }
+                  if (callName === "read_document_fast") {
+                    const result = readDocumentFast(String(callArgs.filePath || ""), {
+                      maxChars: typeof callArgs.maxChars === "number" ? callArgs.maxChars : void 0
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result
+                        }
+                      ]
+                    });
+                    continue;
+                  }
+                  if (callName === "find_project_folder") {
+                    const result = await findAndOpenProjectFolder(String(callArgs.query || ""), {
+                      open: callArgs.open !== false
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result
+                        }
+                      ]
+                    });
+                    continue;
+                  }
+                  if (callName === "cleanup_windows") {
+                    const mode = callArgs.mode === "close" ? "close" : "minimize";
+                    const keepTitles = Array.isArray(callArgs.keepTitles) ? callArgs.keepTitles.map((t) => String(t)) : void 0;
+                    const result = await executeCloseUnnecessaryWindows({
+                      mode,
+                      keepTitles,
+                      approved: false
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result
                         }
                       ]
                     });

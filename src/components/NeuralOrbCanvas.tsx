@@ -251,6 +251,10 @@ export const NeuralOrbCanvas: React.FC<NeuralOrbCanvasProps> = ({
 
     const render = (now: number) => {
       rafId = requestAnimationFrame(render);
+      if (document.hidden) {
+        lastTick = now;
+        return;
+      }
       const elapsedMs = now - lastTick;
       if (elapsedMs < minFrameMs) return;
       lastTick = now - (elapsedMs % minFrameMs);

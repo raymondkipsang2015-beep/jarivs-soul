@@ -206,6 +206,20 @@ export const electronBridgeClient = {
   async writeClipboard(text: string): Promise<{ ok: boolean }> {
     return callElectronBridge('writeClipboard', { text });
   },
+  async setScreenFreeze(params: {
+    frozen: boolean;
+    reason?: string;
+    timeoutSec?: number;
+  }): Promise<{ ok: boolean; frozen: boolean; autoUnfreezeAt: string | null }> {
+    return callElectronBridge('setScreenFreeze', { ...params });
+  },
+  async getScreenFreezeStatus(): Promise<{
+    frozen: boolean;
+    reason: string;
+    autoUnfreezeAt: string | null;
+  }> {
+    return callElectronBridge('getScreenFreezeStatus', {});
+  },
   async emergencyStop(reason?: string): Promise<{ ok: boolean }> {
     return callElectronBridge('emergencyStop', { reason });
   },

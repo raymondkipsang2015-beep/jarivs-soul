@@ -39,6 +39,15 @@ export function classifyDesktopFailure(errorMsg: string, context?: {
   if (msg.includes('404') || msg.includes('err_') || msg.includes('navigation') || msg.includes('dns')) {
     return 'navigation_error';
   }
+  if (
+    msg.includes('quota') ||
+    msg.includes('rate limit') ||
+    msg.includes('429') ||
+    msg.includes('all configured ai providers') ||
+    msg.includes('provider')
+  ) {
+    return 'network_or_timeout';
+  }
   if (msg.includes('timeout') || msg.includes('network') || msg.includes('econn')) {
     return 'network_or_timeout';
   }
@@ -56,6 +65,8 @@ export async function runUltronRecovery(params: {
   errorMessage: string;
   expectedWindowTitle?: string;
   beforeSnapshot?: PerceptionSnapshot | null;
+  safeDialogButtons?: Array<{ label: string; x: number; y: number }>;
+  isSecurityDialog?: boolean;
   reObserve: () => Promise<PerceptionSnapshot | null>;
 }): Promise<DesktopRecoveryEvent> {
   const {
@@ -120,15 +131,35 @@ export async function runUltronRecovery(params: {
       }
 
       case 'unexpected_popup_dialog': {
+        if (params.isSecurityDialog) {
+          diagnosis = 'Security/UAC/SmartScreen dialog detected.';
+          strategyApplied = 'Refused automatic dismissal of security prompt. Waiting for explicit user interaction.';
+          recovered = false;
+          break;
+        }
+        const safeBtn = params.safeDialogButtons?.[0];
+        if (safeBtn && isElectronBridgeConnected()) {
+          diagnosis = `Unexpected modal dialog detected with safe button "${safeBtn.label}".`;
+          strategyApplied = `Clicked safe non-destructive button "${safeBtn.label}" at (${safeBtn.x},${safeBtn.y}) and refreshed observation.`;
+          await serializedInputQueue.enqueue(`Ultron click safe dialog button "${safeBtn.label}"`, () =>
+            electronBridgeClient.mouseAction({ action: 'click', x: safeBtn.x, y: safeBtn.y }),
+          );
+          await new Promise((r) => setTimeout(r, 200));
+          await reObserve();
+          recovered = true;
+          break;
+        }
         diagnosis = 'Unexpected modal dialog intercepted foreground interaction.';
-        strategyApplied = 'Captured fresh dialog snapshot; if safe, issuing Escape key or surfacing to user.';
-        if (isElectronBridgeConnected()) {
+        strategyApplied = 'Captured fresh dialog snapshot; attempting safe Escape key dismissal once.';
+        if (isElectronBridgeConnected() && attempt === 1) {
           await serializedInputQueue.enqueue('Ultron dismiss safe modal (Escape)', () =>
             electronBridgeClient.keyboardAction({ action: 'press_key', key: 'escape' }),
           );
+          await reObserve();
+          recovered = true;
+        } else {
+          recovered = false;
         }
-        await reObserve();
-        recovered = true;
         break;
       }
 
