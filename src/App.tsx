@@ -204,6 +204,11 @@ export default function App() {
   const [liveTranscriptAssistant, setLiveTranscriptAssistant] = useState('');
   const [visionMode, setVisionMode] = useState<'off' | 'screen' | 'camera'>('off');
   const [standbyStatus, setStandbyStatus] = useState<'armed' | 'paused' | 'error' | 'stopped'>('stopped');
+  const visionModeRef = useRef<'off' | 'screen' | 'camera'>('off');
+  visionModeRef.current = visionMode;
+  const toggleVisionRef = useRef<(mode: 'screen' | 'camera') => Promise<void>>(async () => undefined);
+  const stopVisionRef = useRef<() => void>(() => undefined);
+  const describeCameraRef = useRef<(prompt: string) => Promise<void>>(async () => undefined);
 
   // Share real mic/camera privacy status with the separate transparent floating orb window
   useEffect(() => {
@@ -1514,6 +1519,9 @@ export default function App() {
       speakSystemCue('Could not reach the vision service right now.');
     }
   };
+  toggleVisionRef.current = toggleVision;
+  stopVisionRef.current = stopVision;
+  describeCameraRef.current = describeCurrentCameraFrame;
 
   // Live Voice Session Helpers
   const stopLiveSession = useCallback(() => {
@@ -1925,11 +1933,11 @@ export default function App() {
               }) => {
                 const clientAction = res?.data?.clientAction;
                 if (clientAction === 'open_camera') {
-                  if (visionMode !== 'camera') void toggleVision('camera');
+                  if (visionModeRef.current !== 'camera') void toggleVisionRef.current('camera');
                 } else if (clientAction === 'close_camera') {
-                  stopVision();
+                  stopVisionRef.current();
                 } else if (clientAction === 'describe_camera') {
-                  void describeCurrentCameraFrame(trailing);
+                  void describeCameraRef.current(trailing);
                   return;
                 }
                 if (res?.spokenReply) {

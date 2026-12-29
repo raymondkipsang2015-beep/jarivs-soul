@@ -128,6 +128,9 @@ async function getOcrWorker(): Promise<Worker> {
       errorHandler: () => {
         // Prevent uncaught Worker exception on malformed frames
       },
+    }).catch((err) => {
+      ocrWorkerPromise = null;
+      throw err;
     });
   }
   return ocrWorkerPromise;
@@ -160,11 +163,17 @@ export async function extractOcrElements(
   }
   const worker = await getOcrWorker();
 
+  let timer: ReturnType<typeof setTimeout> | null = null;
   const result = await Promise.race([
-    worker.recognize(buf, {}, { blocks: true, text: true }),
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('OCR recognition timed out')), timeoutMs),
-    ),
+    worker.recognize(buf, {}, { blocks: true, text: true }).finally(() => {
+      if (timer) clearTimeout(timer);
+    }),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        void terminateOcrWorker();
+        reject(new Error('OCR recognition timed out'));
+      }, timeoutMs);
+    }),
   ]);
 
   const rawText = (result.data.text || '').trim();

@@ -5017,8 +5017,10 @@ async function startServer() {
 
   startProactiveMonitor(() => ai, 30000);
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Jarvis-Soul server running on http://0.0.0.0:${PORT}`);
+  const BIND_HOST =
+    process.env.HOST || (process.env.ELECTRON_RUN_AS_NODE === '1' ? '127.0.0.1' : '0.0.0.0');
+  server.listen(PORT, BIND_HOST, () => {
+    console.log(`Jarvis-Soul server running on http://${BIND_HOST}:${PORT}`);
   });
 }
 

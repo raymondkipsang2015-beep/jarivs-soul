@@ -179,9 +179,11 @@ export async function discoverPcFeatures(skillsRootDir: string): Promise<PcCapab
     }
   }
 
+  const rawModel = (cpus[0]?.model || '').trim();
+  const cleanCpuModel = rawModel && rawModel.toLowerCase() !== 'unknown' ? rawModel : 'CPU';
   const availTools = devTools.filter((d) => d.available).map((d) => d.name);
   const summaryParts = [
-    `${cpus[0]?.model || 'CPU'} (${cpus.length} cores), ${freeRamGb} GB free of ${totalRamGb} GB RAM`,
+    `${cleanCpuModel} (${cpus.length} cores), ${freeRamGb} GB free of ${totalRamGb} GB RAM`,
     `${availTools.length} dev tool${availTools.length === 1 ? '' : 's'} (${availTools.join(', ') || 'none'})`,
     `${activeSkills.length} active forged skill${activeSkills.length === 1 ? '' : 's'}`,
   ];
@@ -190,7 +192,7 @@ export async function discoverPcFeatures(skillsRootDir: string): Promise<PcCapab
       `${installedAppsCount} installed apps, ${devices.cameras.length} camera(s), ${devices.audioDevices.length} audio device(s), ${devices.bluetoothDevices.length} Bluetooth device(s)`,
     );
   } else {
-    summaryParts.push('Connect the Windows desktop app to enumerate installed apps, cameras, audio, and Bluetooth devices.');
+    summaryParts.push('Connect the Windows desktop app to enumerate installed apps, cameras, audio, and Bluetooth devices');
   }
 
   return {
@@ -200,7 +202,7 @@ export async function discoverPcFeatures(skillsRootDir: string): Promise<PcCapab
     platform: process.platform,
     electronConnected: connected,
     hardware: {
-      cpuModel: cpus[0]?.model || 'Unknown CPU',
+      cpuModel: cleanCpuModel,
       cpuCores: cpus.length,
       totalRamGb,
       freeRamGb,

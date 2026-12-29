@@ -3917,6 +3917,9 @@ async function getOcrWorker() {
     ocrWorkerPromise = createWorker("eng", 1, {
       errorHandler: () => {
       }
+    }).catch((err) => {
+      ocrWorkerPromise = null;
+      throw err;
     });
   }
   return ocrWorkerPromise;
@@ -3942,11 +3945,17 @@ async function extractOcrElements(base64, timeoutMs = 12e3) {
     return { text: "", elements: [] };
   }
   const worker = await getOcrWorker();
+  let timer = null;
   const result = await Promise.race([
-    worker.recognize(buf, {}, { blocks: true, text: true }),
-    new Promise(
-      (_, reject) => setTimeout(() => reject(new Error("OCR recognition timed out")), timeoutMs)
-    )
+    worker.recognize(buf, {}, { blocks: true, text: true }).finally(() => {
+      if (timer) clearTimeout(timer);
+    }),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        void terminateOcrWorker();
+        reject(new Error("OCR recognition timed out"));
+      }, timeoutMs);
+    })
   ]);
   const rawText = (result.data.text || "").trim();
   const elements = [];
@@ -9699,9 +9708,11 @@ async function discoverPcFeatures(skillsRootDir) {
       }
     }
   }
+  const rawModel = (cpus[0]?.model || "").trim();
+  const cleanCpuModel = rawModel && rawModel.toLowerCase() !== "unknown" ? rawModel : "CPU";
   const availTools = devTools.filter((d) => d.available).map((d) => d.name);
   const summaryParts = [
-    `${cpus[0]?.model || "CPU"} (${cpus.length} cores), ${freeRamGb} GB free of ${totalRamGb} GB RAM`,
+    `${cleanCpuModel} (${cpus.length} cores), ${freeRamGb} GB free of ${totalRamGb} GB RAM`,
     `${availTools.length} dev tool${availTools.length === 1 ? "" : "s"} (${availTools.join(", ") || "none"})`,
     `${activeSkills.length} active forged skill${activeSkills.length === 1 ? "" : "s"}`
   ];
@@ -9710,7 +9721,7 @@ async function discoverPcFeatures(skillsRootDir) {
       `${installedAppsCount} installed apps, ${devices.cameras.length} camera(s), ${devices.audioDevices.length} audio device(s), ${devices.bluetoothDevices.length} Bluetooth device(s)`
     );
   } else {
-    summaryParts.push("Connect the Windows desktop app to enumerate installed apps, cameras, audio, and Bluetooth devices.");
+    summaryParts.push("Connect the Windows desktop app to enumerate installed apps, cameras, audio, and Bluetooth devices");
   }
   return {
     ok: true,
@@ -9719,7 +9730,7 @@ async function discoverPcFeatures(skillsRootDir) {
     platform: process.platform,
     electronConnected: connected,
     hardware: {
-      cpuModel: cpus[0]?.model || "Unknown CPU",
+      cpuModel: cleanCpuModel,
       cpuCores: cpus.length,
       totalRamGb,
       freeRamGb,
@@ -14934,8 +14945,9 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
     stopProactiveMonitor();
   });
   startProactiveMonitor(() => ai, 3e4);
-  server.listen(PORT, "0.0.0.0", () => {
-    console.log(`Jarvis-Soul server running on http://0.0.0.0:${PORT}`);
+  const BIND_HOST = process.env.HOST || (process.env.ELECTRON_RUN_AS_NODE === "1" ? "127.0.0.1" : "0.0.0.0");
+  server.listen(PORT, BIND_HOST, () => {
+    console.log(`Jarvis-Soul server running on http://${BIND_HOST}:${PORT}`);
   });
 }
 startServer().catch((err) => {

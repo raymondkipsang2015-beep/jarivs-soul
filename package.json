@@ -59,6 +59,7 @@
       "dist-server/**/*",
       "electron/**/*",
       "shared/**/*",
+      "eng.traineddata",
       "package.json"
     ],
     "win": {

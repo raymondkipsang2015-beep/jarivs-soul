@@ -231,6 +231,7 @@ function applyOrbSettingsUpdate(patch, { pushToServer = true } = {}) {
     applyOrbWindowGeometry();
   }
   broadcastToRendererWindows('jarvis:orb-settings', orbSettings);
+  updateTrayMenu();
   if (pushToServer && changed) {
     void syncOrbSettingsToServer(orbSettings);
   }
@@ -1160,6 +1161,7 @@ function registerIpcHandlers() {
   });
 }
 
+if (gotSingleInstanceLock) {
 app.whenReady().then(async () => {
   loadLocalOrbSettings();
 
@@ -1252,6 +1254,7 @@ app.whenReady().then(async () => {
     if ((!orbWindow || orbWindow.isDestroyed()) && orbSettings.enabled) createOrbWindow();
   });
 });
+}
 
 app.on('will-quit', () => {
   isQuitting = true;
