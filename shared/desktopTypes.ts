@@ -181,7 +181,7 @@ export interface MouseActionParams {
 }
 
 export interface KeyboardActionParams {
-  action: 'type_text' | 'press_key' | 'hotkey' | 'open_start_menu' | 'type_and_enter';
+  action: 'type_text' | 'paste_text' | 'press_key' | 'hotkey' | 'open_start_menu' | 'type_and_enter';
   text?: string;
   key?: string;
   keys?: string[];
@@ -189,6 +189,31 @@ export interface KeyboardActionParams {
   requireEditableFocus?: boolean;
   expectedControlType?: string;
   isSensitive?: boolean;
+  restoreClipboard?: boolean;
+}
+
+export interface PowerShellExecResult {
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  transport: string;
+}
+
+export interface DiscoveredInstalledApp extends InstalledAppInfo {
+  appId?: string | null;
+}
+
+export interface FastLaunchResult {
+  launched: boolean;
+  matchedApp?: DiscoveredInstalledApp;
+  matchScore?: number;
+  launchTarget?: string;
+  windowMatched?: boolean;
+  window?: WindowInfo | null;
+  foregroundWindow?: WindowInfo | null;
+  reason?: string;
+  durationMs: number;
 }
 
 export interface AppControlParams {

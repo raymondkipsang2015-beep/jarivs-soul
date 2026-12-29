@@ -43,8 +43,10 @@ import {
   resetGlobalEmergencyStop,
   resolveDesktopApproval,
   resumeDesktopTask,
+  searchInBrowser,
   startAutonomousDesktopTask,
   triggerGlobalEmergencyStop,
+  writeTextInApp,
 } from './server/desktop/desktopAgent';
 import {
   electronBridgeClient,
@@ -55,16 +57,29 @@ import {
 import { observeDesktop, terminateOcrWorker } from './server/desktop/perceptionEngine';
 import { playwrightDriver } from './server/desktop/playwrightDriver';
 import { appCatalogue } from './server/desktop/appCatalogue';
+import { classifyPowerShellCommandSafety } from './server/desktop/safetyGate';
 import {
   executeGuiTool,
   getGuiToolRegistry,
   runAiGuiAppLaunch,
   runGuiAcceptanceBenchmarkSuite,
+  smartLaunchAnyInstalledApp,
 } from './server/desktop/guiToolRegistry';
 import {
   getLatestLaunchTelemetry,
   getRecentLaunchTelemetry,
 } from './server/desktop/launchMetrics';
+import {
+  addOrUpdateRoutine,
+  collectPcTelemetry,
+  generateProactiveBriefing,
+  getProactiveStatusSnapshot,
+  removeProactiveRoutine,
+  startProactiveMonitor,
+  stopProactiveMonitor,
+  subscribeProactiveEvents,
+  updateProactiveConfig,
+} from './server/proactiveMonitor';
 import {
   ALL_PROVIDER_IDS,
   generateUnifiedContent,
@@ -88,6 +103,11 @@ import type {
   MouseActionParams,
 } from './shared/desktopTypes';
 import type { OrbLifecycleEvent, OrbMenuCommand, OrbSettings } from './shared/orbTypes';
+import {
+  describeApprovalForSpeech,
+  isSleepPhrase,
+  matchDesktopVoiceControl,
+} from './shared/voiceCommands';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -387,6 +407,108 @@ const liveDesktopControlDecl: FunctionDeclaration = {
 
 const liveGuiLaunchAppDecl: FunctionDeclaration = {
   ...guiLaunchAppDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+
+const runPowerShellDecl: FunctionDeclaration = {
+  name: 'run_powershell',
+  description:
+    'Execute a fast sub-second PowerShell command via the warm persistent Windows worker. Safe read-only/system query commands execute immediately; destructive, elevated, install, registry, download-exec, file-write, or secret-access commands are blocked until the user explicitly approves.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      command: { type: Type.STRING, description: 'PowerShell command to execute.' },
+      timeoutMs: { type: Type.NUMBER, description: 'Optional timeout in milliseconds (default 10000).' },
+    },
+    required: ['command'],
+  },
+};
+
+const smartLaunchAppDecl: FunctionDeclaration = {
+  name: 'smart_launch_app',
+  description:
+    'Open ANY application installed on this Windows PC (Steam, Spotify, VS Code, Photoshop, VLC, Word, Excel, Discord, Chrome, Notepad, Store apps, etc.) by searching the live installed-app index (Get-StartApps, Start Menu shortcuts, Registry App Paths) with automatic visible Windows Start Search fallback and verification.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      appName: { type: Type.STRING, description: 'Application name to open.' },
+    },
+    required: ['appName'],
+  },
+};
+
+const writeInAppDecl: FunctionDeclaration = {
+  name: 'write_in_app',
+  description:
+    'Open or focus any desktop application (e.g., Notepad, Word, VS Code, Sticky Notes), automatically dismiss safe startup popups if present, focus its editable area, write full multi-paragraph text cleanly and rapidly, and verify the live screen.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      appName: { type: Type.STRING, description: 'Target application name (e.g., Notepad).' },
+      text: { type: Type.STRING, description: 'Full text or multiple paragraphs to write.' },
+      pressEnter: { type: Type.BOOLEAN, description: 'Optional: press Enter after writing.' },
+      clearFirst: { type: Type.BOOLEAN, description: 'Optional: Ctrl+A select all before replacing.' },
+    },
+    required: ['appName', 'text'],
+  },
+};
+
+const searchInBrowserDecl: FunctionDeclaration = {
+  name: 'search_in_browser',
+  description:
+    'Open or focus Google Chrome or Microsoft Edge, adapt to any safe startup popup (e.g., Restore pages, Got it, Not now), focus the address bar, search Google or Bing for the query, handle cookie/consent popups safely, and verify the live results page.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      query: { type: Type.STRING, description: 'Search query (e.g., William Ruto).' },
+      browserName: { type: Type.STRING, description: 'Browser name (default: Google Chrome).' },
+      engine: { type: Type.STRING, description: 'Search engine: google or bing (default: google).' },
+    },
+    required: ['query'],
+  },
+};
+
+const getPcTelemetryDecl: FunctionDeclaration = {
+  name: 'get_pc_telemetry',
+  description:
+    'Read real-time PC health telemetry (CPU load, RAM used/free, uptime, battery percentage/charging on Windows, disk space, active window title, and desktop agent status).',
+  parameters: { type: Type.OBJECT, properties: {} },
+};
+
+const generateBriefingDecl: FunctionDeclaration = {
+  name: 'generate_briefing',
+  description:
+    'Generate a concise proactive system briefing summarizing PC health, battery/storage, active windows, and current tasks.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      extraContext: { type: Type.STRING, description: 'Optional focus topic for the briefing.' },
+    },
+  },
+};
+
+const liveRunPowerShellDecl: FunctionDeclaration = {
+  ...runPowerShellDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const liveSmartLaunchAppDecl: FunctionDeclaration = {
+  ...smartLaunchAppDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const liveWriteInAppDecl: FunctionDeclaration = {
+  ...writeInAppDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const liveSearchInBrowserDecl: FunctionDeclaration = {
+  ...searchInBrowserDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const liveGetPcTelemetryDecl: FunctionDeclaration = {
+  ...getPcTelemetryDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const liveGenerateBriefingDecl: FunctionDeclaration = {
+  ...generateBriefingDecl,
   behavior: Behavior.NON_BLOCKING,
 };
 
@@ -743,6 +865,7 @@ function buildSystemInstruction(ctx?: SoulContextPayload): string {
     '- When the user asks for a countdown or focus timer, call `manage_timer`.',
     '- You have a full-body physical 3D humanoid robot body in the studio bay. When the user asks you to move, walk, run, turn, come closer, wave, sit, stand, kneel, point, or look around, call `control_robot` with the matching command.',
     '- You can inspect the user desktop (`desktop_observe`), launch Windows apps strictly via visible Windows Start/Search GUI tools (`gui_launch_app` & `gui_tool_registry`), and execute autonomous multi-step workflows (`desktop_control`) with safety approval gates. Never use hidden Start-Process shortcuts, and never claim an app opened unless verified.',
+    '- The user can operate hands-free by speaking "approve", "approve all safe", "deny", "pause task", "resume task", "emergency stop", or "go to sleep". Safety approvals are enforced directly from the user\'s voice transcript—never claim a risky action is approved until the user confirms it.',
     '- Keep responses sharp, grounded, natural, and free of filler pleasantries.',
   ].join('\n');
 }
@@ -941,6 +1064,12 @@ async function startServer() {
             desktopControlDecl,
             guiLaunchAppDecl,
             guiToolRegistryDecl,
+            runPowerShellDecl,
+            smartLaunchAppDecl,
+            writeInAppDecl,
+            searchInBrowserDecl,
+            getPcTelemetryDecl,
+            generateBriefingDecl,
             ...dynamicDeclarations,
           ],
         },
@@ -1191,6 +1320,198 @@ async function startServer() {
                   },
                 };
               }
+            }
+
+            if (callName === 'run_powershell') {
+              const command = String(args.command || '').trim();
+              const safety = classifyPowerShellCommandSafety(command);
+              if (safety.requiresApproval) {
+                executionSteps.push({
+                  step: stepIndex,
+                  kind: 'run_powershell',
+                  title: 'PowerShell Safety Gate',
+                  status: 'awaiting_approval',
+                  detail: safety.reason,
+                  input: { command },
+                });
+                return {
+                  functionResponse: {
+                    id: call.id,
+                    name: callName,
+                    response: {
+                      status: 'requires_approval',
+                      command,
+                      safety,
+                      note: 'Do NOT execute this automatically. Explain the risk plainly and ask the user for explicit approval in chat or Desktop controls.',
+                    },
+                  },
+                };
+              }
+              if (!isElectronBridgeConnected()) {
+                executionSteps.push({
+                  step: stepIndex,
+                  kind: 'run_powershell',
+                  title: 'Run PowerShell',
+                  status: 'error',
+                  detail: 'Windows Electron desktop shell is not connected.',
+                });
+                return {
+                  functionResponse: {
+                    id: call.id,
+                    name: callName,
+                    response: {
+                      status: 'error',
+                      error: 'Fast PowerShell execution requires the connected Windows Electron shell.',
+                    },
+                  },
+                };
+              }
+              try {
+                const res = await electronBridgeClient.runPowerShell(
+                  command,
+                  typeof args.timeoutMs === 'number' ? args.timeoutMs : 10000,
+                );
+                executionSteps.push({
+                  step: stepIndex,
+                  kind: 'run_powershell',
+                  title: `PowerShell (${res.durationMs}ms)`,
+                  status: res.ok ? 'completed' : 'error',
+                  detail: (res.stdout || res.stderr || 'Done').slice(0, 180),
+                  durationMs: res.durationMs,
+                  output: res,
+                });
+                return {
+                  functionResponse: {
+                    id: call.id,
+                    name: callName,
+                    response: res as unknown as Record<string, unknown>,
+                  },
+                };
+              } catch (err) {
+                const errMsg = err instanceof Error ? err.message : String(err);
+                executionSteps.push({
+                  step: stepIndex,
+                  kind: 'run_powershell',
+                  title: 'Run PowerShell',
+                  status: 'error',
+                  detail: errMsg,
+                });
+                return {
+                  functionResponse: {
+                    id: call.id,
+                    name: callName,
+                    response: { status: 'error', error: errMsg },
+                  },
+                };
+              }
+            }
+
+            if (callName === 'smart_launch_app') {
+              const appName = String(args.appName || '').trim();
+              const res = await smartLaunchAnyInstalledApp(ai, appName, { verifyWithVision: true });
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'smart_launch_app',
+                title: `Smart Launch: ${appName}`,
+                status: res.ok ? 'completed' : 'error',
+                detail: res.ok ? res.evidence : res.error || res.evidence,
+                durationMs: res.durationMs,
+                output: res,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: res as unknown as Record<string, unknown>,
+                },
+              };
+            }
+
+            if (callName === 'write_in_app') {
+              const res = await writeTextInApp(ai, {
+                appName: String(args.appName || '').trim(),
+                text: String(args.text || ''),
+                pressEnter: Boolean(args.pressEnter),
+                clearFirst: Boolean(args.clearFirst),
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'write_in_app',
+                title: `Write in ${String(args.appName || 'app')}`,
+                status: res.ok ? 'completed' : 'error',
+                detail: res.ok ? res.evidence : res.error || 'Write failed',
+                output: res,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: res as unknown as Record<string, unknown>,
+                },
+              };
+            }
+
+            if (callName === 'search_in_browser') {
+              const res = await searchInBrowser(ai, {
+                query: String(args.query || '').trim(),
+                browserName: typeof args.browserName === 'string' ? args.browserName : undefined,
+                engine: args.engine === 'bing' ? 'bing' : 'google',
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'search_in_browser',
+                title: `Browser Search: ${String(args.query || '').slice(0, 40)}`,
+                status: res.ok ? 'completed' : 'error',
+                detail: res.ok ? res.evidence : res.error || 'Search failed',
+                output: res,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: res as unknown as Record<string, unknown>,
+                },
+              };
+            }
+
+            if (callName === 'get_pc_telemetry') {
+              const telemetry = await collectPcTelemetry();
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'get_pc_telemetry',
+                title: 'Read Live PC Telemetry',
+                status: 'completed',
+                detail: `CPU ${telemetry.cpuUsagePct}% · RAM ${telemetry.memoryUsagePct}%`,
+                output: telemetry,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: telemetry as unknown as Record<string, unknown>,
+                },
+              };
+            }
+
+            if (callName === 'generate_briefing') {
+              const briefing = await generateProactiveBriefing(ai, {
+                extraContext: typeof args.extraContext === 'string' ? args.extraContext : undefined,
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'generate_briefing',
+                title: 'Generate System Briefing',
+                status: 'completed',
+                detail: briefing.text.slice(0, 140),
+                output: briefing,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: briefing as unknown as Record<string, unknown>,
+                },
+              };
             }
 
             if (callName === 'auto_forge_skill') {
@@ -2177,6 +2498,218 @@ async function startServer() {
     }
   });
 
+  // --- Proactive Awareness, Live PC Telemetry & Morning Briefings ---
+  app.get('/api/proactive/status', async (_req, res) => {
+    try {
+      const telemetry = await collectPcTelemetry();
+      return res.json(getProactiveStatusSnapshot(telemetry));
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to read PC telemetry.',
+      });
+    }
+  });
+
+  app.get('/api/proactive/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const sendEvent = (payload: unknown) => {
+      try {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      } catch {
+        // ignore closed socket
+      }
+    };
+
+    sendEvent({
+      type: 'snapshot',
+      timestamp: new Date().toISOString(),
+      status: getProactiveStatusSnapshot(),
+    });
+
+    const unsub = subscribeProactiveEvents((evt) => sendEvent(evt));
+    const hb = setInterval(() => {
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        // ignore
+      }
+    }, 20000);
+    hb.unref?.();
+
+    req.on('close', () => {
+      clearInterval(hb);
+      unsub();
+    });
+  });
+
+  app.post('/api/proactive/briefing', async (req, res) => {
+    try {
+      const { extraContext, routineLabel } = (req.body || {}) as {
+        extraContext?: string;
+        routineLabel?: string;
+      };
+      const briefing = await generateProactiveBriefing(ai, {
+        extraContext: typeof extraContext === 'string' ? extraContext.slice(0, 240) : undefined,
+        routineLabel: typeof routineLabel === 'string' ? routineLabel.slice(0, 80) : undefined,
+      });
+      return res.json({ ok: true, briefing });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to generate briefing.',
+      });
+    }
+  });
+
+  app.post('/api/proactive/config', (req, res) => {
+    try {
+      const cfg = updateProactiveConfig((req.body || {}) as Record<string, unknown>);
+      return res.json({ ok: true, config: cfg });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to update proactive config.',
+      });
+    }
+  });
+
+  app.post('/api/proactive/routines', (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        id?: string;
+        label?: string;
+        timeHHMM?: string;
+        prompt?: string;
+        enabled?: boolean;
+      };
+      const routine = addOrUpdateRoutine({
+        id: typeof body.id === 'string' ? body.id : undefined,
+        label: String(body.label || ''),
+        timeHHMM: String(body.timeHHMM || ''),
+        prompt: typeof body.prompt === 'string' ? body.prompt : undefined,
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+      });
+      return res.json({ ok: true, routine });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to save routine.',
+      });
+    }
+  });
+
+  app.delete('/api/proactive/routines/:id', (req, res) => {
+    const removed = removeProactiveRoutine(String(req.params.id || ''));
+    if (!removed) {
+      return res.status(404).json({ error: 'Routine not found.' });
+    }
+    return res.json({ ok: true });
+  });
+
+  // --- Fast PowerShell Runner, Universal App Discovery/Launcher, Write-In-App, Browser Search ---
+  app.post('/api/desktop/powershell', async (req, res) => {
+    const { command, timeoutMs, approved } = (req.body || {}) as {
+      command?: string;
+      timeoutMs?: number;
+      approved?: boolean;
+    };
+    const cmd = typeof command === 'string' ? command.trim() : '';
+    const safety = classifyPowerShellCommandSafety(cmd);
+    if (safety.riskLevel === 'blocked') {
+      return res.status(400).json({ ok: false, error: safety.reason, safety });
+    }
+    if (safety.requiresApproval && approved !== true) {
+      return res.status(403).json({
+        ok: false,
+        requiresApproval: true,
+        safety,
+        error: safety.reason,
+      });
+    }
+    if (!isElectronBridgeConnected()) {
+      return res.status(503).json({
+        ok: false,
+        safety,
+        error: 'Fast PowerShell execution requires the connected Windows Electron desktop shell.',
+      });
+    }
+    try {
+      const result = await electronBridgeClient.runPowerShell(
+        cmd,
+        typeof timeoutMs === 'number' ? timeoutMs : 10000,
+      );
+      return res.json({ ...result, safety });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        safety,
+        error: err instanceof Error ? err.message : 'PowerShell execution failed.',
+      });
+    }
+  });
+
+  app.get('/api/desktop/installed-apps', async (_req, res) => {
+    if (!isElectronBridgeConnected()) {
+      return res.json({ connected: false, apps: [], count: 0 });
+    }
+    try {
+      const apps = await electronBridgeClient.discoverInstalledApps();
+      return res.json({ connected: true, apps, count: apps.length });
+    } catch (err) {
+      return res.status(500).json({
+        connected: true,
+        apps: [],
+        count: 0,
+        error: err instanceof Error ? err.message : 'Unable to discover installed apps.',
+      });
+    }
+  });
+
+  app.post('/api/desktop/smart-launch', async (req, res) => {
+    const { appName, verifyWithVision } = (req.body || {}) as {
+      appName?: string;
+      verifyWithVision?: boolean;
+    };
+    if (!appName || typeof appName !== 'string' || !appName.trim()) {
+      return res.status(400).json({ ok: false, error: 'appName is required.' });
+    }
+    const result = await smartLaunchAnyInstalledApp(ai, appName.trim(), {
+      verifyWithVision: verifyWithVision !== false,
+    });
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/desktop/write-in-app', async (req, res) => {
+    const { appName, text, pressEnter, clearFirst } = (req.body || {}) as {
+      appName?: string;
+      text?: string;
+      pressEnter?: boolean;
+      clearFirst?: boolean;
+    };
+    const result = await writeTextInApp(ai, {
+      appName: String(appName || ''),
+      text: String(text || ''),
+      pressEnter: Boolean(pressEnter),
+      clearFirst: Boolean(clearFirst),
+    });
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/desktop/browser-search', async (req, res) => {
+    const { query, browserName, engine } = (req.body || {}) as {
+      query?: string;
+      browserName?: string;
+      engine?: 'google' | 'bing';
+    };
+    const result = await searchInBrowser(ai, {
+      query: String(query || ''),
+      browserName: typeof browserName === 'string' ? browserName : undefined,
+      engine: engine === 'bing' ? 'bing' : 'google',
+    });
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+
   // --- Floating Neural AI Orb Lifecycle, Settings, Commands & SSE Stream ---
   app.get('/api/orb/state', (_req, res) => {
     return res.json({
@@ -2311,6 +2844,7 @@ async function startServer() {
   const ALLOWED_ORB_COMMANDS = new Set<OrbMenuCommand>([
     'open-chat',
     'activate-voice',
+    'toggle-hands-free',
     'stop-operation',
     'view-task',
     'open-settings',
@@ -2422,6 +2956,135 @@ async function startServer() {
       }
     };
 
+    let liveUtteranceBuffer = '';
+    let lastVoiceControlKey = '';
+    let lastVoiceControlAt = 0;
+    const announcedApprovalIds = new Set<string>();
+
+    const onDesktopEventForLive = (evt: { status?: { activeTask?: { id?: string; status?: string; pendingApproval?: { id?: string; status?: string; summary?: string } | null } | null } }) => {
+      if (isClosed) return;
+      const task = evt?.status?.activeTask;
+      const pending = task?.pendingApproval;
+      if (task?.id && pending?.id && pending.status === 'pending' && !announcedApprovalIds.has(pending.id)) {
+        announcedApprovalIds.add(pending.id);
+        sendJson({
+          type: 'desktopPrompt',
+          kind: 'approval_needed',
+          taskId: task.id,
+          approvalId: pending.id,
+          text: describeApprovalForSpeech(pending.summary || 'Sensitive desktop action'),
+        });
+      }
+    };
+    desktopEvents.on('update', onDesktopEventForLive);
+
+    const handleLiveVoiceTranscriptControl = (chunk: string) => {
+      liveUtteranceBuffer = `${liveUtteranceBuffer} ${chunk}`.replace(/\s+/g, ' ').trim().slice(-240);
+      const runtime = getDesktopRuntimeStatus();
+      const activeTask = runtime.activeTask;
+      const hasPendingApproval = Boolean(activeTask?.pendingApproval?.status === 'pending');
+      const hasActiveTask = Boolean(
+        activeTask &&
+          (activeTask.status === 'running' ||
+            activeTask.status === 'paused' ||
+            activeTask.status === 'awaiting_approval'),
+      );
+
+      const action = matchDesktopVoiceControl(liveUtteranceBuffer, {
+        hasPendingApproval,
+        hasActiveTask,
+        emergencyStopped: runtime.emergencyStopped,
+      });
+
+      const now = Date.now();
+      const dedupeKey = `${action || ''}:${activeTask?.pendingApproval?.id || activeTask?.id || 'global'}`;
+
+      if (action && !(dedupeKey === lastVoiceControlKey && now - lastVoiceControlAt < 2500)) {
+        lastVoiceControlKey = dedupeKey;
+        lastVoiceControlAt = now;
+        liveUtteranceBuffer = '';
+
+        try {
+          if (action === 'emergency_stop') {
+            triggerGlobalEmergencyStop('Spoken voice command: Emergency stop');
+            sendJson({
+              type: 'voiceControl',
+              action,
+              message: 'Emergency stop activated. All desktop actions halted.',
+            });
+          } else if (action === 'reset_emergency') {
+            resetGlobalEmergencyStop();
+            sendJson({
+              type: 'voiceControl',
+              action,
+              message: 'Emergency stop cleared. Ready for commands.',
+            });
+          } else if (action === 'approve' && activeTask?.id) {
+            resolveDesktopApproval(activeTask.id, { approved: true, approveAllSafeForTask: false });
+            sendJson({
+              type: 'voiceControl',
+              action,
+              taskId: activeTask.id,
+              message: 'Approved. Proceeding with the step.',
+            });
+          } else if (action === 'approve_safe_task' && activeTask?.id) {
+            resolveDesktopApproval(activeTask.id, { approved: true, approveAllSafeForTask: true });
+            sendJson({
+              type: 'voiceControl',
+              action,
+              taskId: activeTask.id,
+              message: 'Approved for the rest of this task.',
+            });
+          } else if (action === 'deny' && activeTask?.id) {
+            resolveDesktopApproval(activeTask.id, { approved: false, approveAllSafeForTask: false });
+            sendJson({
+              type: 'voiceControl',
+              action,
+              taskId: activeTask.id,
+              message: 'Action rejected and stopped.',
+            });
+          } else if (action === 'pause' && activeTask?.id && activeTask.status === 'running') {
+            pauseDesktopTask(activeTask.id);
+            sendJson({
+              type: 'voiceControl',
+              action,
+              taskId: activeTask.id,
+              message: 'Desktop task paused.',
+            });
+          } else if (action === 'resume' && activeTask?.id && activeTask.status === 'paused') {
+            resumeDesktopTask(activeTask.id);
+            sendJson({
+              type: 'voiceControl',
+              action,
+              taskId: activeTask.id,
+              message: 'Desktop task resumed.',
+            });
+          }
+        } catch (err) {
+          sendJson({
+            type: 'voiceControl',
+            action,
+            message: err instanceof Error ? err.message : 'Unable to apply voice command.',
+          });
+        }
+        return;
+      }
+
+      if (!hasPendingApproval && isSleepPhrase(liveUtteranceBuffer)) {
+        const sleepKey = 'sleep:global';
+        if (!(sleepKey === lastVoiceControlKey && now - lastVoiceControlAt < 2500)) {
+          lastVoiceControlKey = sleepKey;
+          lastVoiceControlAt = now;
+          liveUtteranceBuffer = '';
+          sendJson({
+            type: 'voiceControl',
+            action: 'sleep',
+            message: 'Standing by. Say Hey Jarvis to wake me.',
+          });
+        }
+      }
+    };
+
     clientWs.on('message', async (raw) => {
       try {
         let msg: {
@@ -2494,6 +3157,12 @@ async function startServer() {
                 liveDesktopObserveDecl,
                 liveDesktopControlDecl,
                 liveGuiLaunchAppDecl,
+                liveRunPowerShellDecl,
+                liveSmartLaunchAppDecl,
+                liveWriteInAppDecl,
+                liveSearchInBrowserDecl,
+                liveGetPcTelemetryDecl,
+                liveGenerateBriefingDecl,
                 ...liveDynamicDecls,
               ],
             },
@@ -2523,6 +3192,7 @@ async function startServer() {
                     type: 'inputTranscript',
                     text: content.inputTranscription.text,
                   });
+                  handleLiveVoiceTranscriptControl(content.inputTranscription.text);
                 }
                 if (content?.outputTranscription?.text) {
                   sendJson({
@@ -2542,6 +3212,7 @@ async function startServer() {
                 }
 
                 if (content?.turnComplete) {
+                  liveUtteranceBuffer = '';
                   sendJson({ type: 'turnComplete' });
                 }
 
@@ -2766,6 +3437,142 @@ async function startServer() {
                     }
                   }
 
+                  if (callName === 'run_powershell') {
+                    const command = String(callArgs.command || '').trim();
+                    const safety = classifyPowerShellCommandSafety(command);
+                    if (safety.requiresApproval) {
+                      liveSession?.sendToolResponse({
+                        functionResponses: [
+                          {
+                            id: call.id,
+                            name: callName,
+                            response: {
+                              status: 'requires_approval',
+                              command,
+                              safety,
+                              note: 'Tell the user this PowerShell command needs explicit approval before running and explain why briefly.',
+                            },
+                          },
+                        ],
+                      });
+                      continue;
+                    }
+                    try {
+                      if (!isElectronBridgeConnected()) {
+                        throw new Error('Fast PowerShell execution requires the connected Windows Electron shell.');
+                      }
+                      const result = await electronBridgeClient.runPowerShell(
+                        command,
+                        typeof callArgs.timeoutMs === 'number' ? callArgs.timeoutMs : 10000,
+                      );
+                      liveSession?.sendToolResponse({
+                        functionResponses: [
+                          {
+                            id: call.id,
+                            name: callName,
+                            response: result as unknown as Record<string, unknown>,
+                          },
+                        ],
+                      });
+                    } catch (err) {
+                      liveSession?.sendToolResponse({
+                        functionResponses: [
+                          {
+                            id: call.id,
+                            name: callName,
+                            response: {
+                              status: 'error',
+                              error: err instanceof Error ? err.message : 'PowerShell failed',
+                            },
+                          },
+                        ],
+                      });
+                    }
+                    continue;
+                  }
+
+                  if (callName === 'smart_launch_app') {
+                    const appName = String(callArgs.appName || '').trim();
+                    const result = await smartLaunchAnyInstalledApp(ai, appName, { verifyWithVision: true });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result as unknown as Record<string, unknown>,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'write_in_app') {
+                    const result = await writeTextInApp(ai, {
+                      appName: String(callArgs.appName || '').trim(),
+                      text: String(callArgs.text || ''),
+                      pressEnter: Boolean(callArgs.pressEnter),
+                      clearFirst: Boolean(callArgs.clearFirst),
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result as unknown as Record<string, unknown>,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'search_in_browser') {
+                    const result = await searchInBrowser(ai, {
+                      query: String(callArgs.query || '').trim(),
+                      browserName: typeof callArgs.browserName === 'string' ? callArgs.browserName : undefined,
+                      engine: callArgs.engine === 'bing' ? 'bing' : 'google',
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result as unknown as Record<string, unknown>,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'get_pc_telemetry') {
+                    const telemetry = await collectPcTelemetry();
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: telemetry as unknown as Record<string, unknown>,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'generate_briefing') {
+                    const briefing = await generateProactiveBriefing(ai, {
+                      extraContext: typeof callArgs.extraContext === 'string' ? callArgs.extraContext : undefined,
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: briefing as unknown as Record<string, unknown>,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
                   if (
                     callName === 'remember_fact' ||
                     callName === 'create_task' ||
@@ -2861,6 +3668,7 @@ async function startServer() {
     clientWs.on('close', () => {
       isClosed = true;
       clearInterval(wsHeartbeat);
+      desktopEvents.off('update', onDesktopEventForLive);
       endLiveListening();
       try {
         liveSession?.close();
@@ -2883,6 +3691,7 @@ async function startServer() {
 
     orbStateController.clearTransientOperationsOnShutdown();
     orbStateController.dispose();
+    stopProactiveMonitor();
     for (const client of wss.clients) {
       try {
         client.close(1001, 'Server shutting down');
@@ -2908,7 +3717,10 @@ async function startServer() {
 
   server.on('close', () => {
     orbStateController.clearTransientOperationsOnShutdown();
+    stopProactiveMonitor();
   });
+
+  startProactiveMonitor(() => ai, 30000);
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Jarvis-Soul server running on http://0.0.0.0:${PORT}`);

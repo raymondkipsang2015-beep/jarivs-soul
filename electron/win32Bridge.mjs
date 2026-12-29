@@ -573,6 +573,29 @@ function Invoke-KeyboardAction($p) {
     [JarvisWin32]::SendUnicodeText([string]$p.text)
     return @{ ok = $true }
   }
+  if ($p.action -eq 'paste_text') {
+    $textToPaste = [string]$p.text
+    $prevClip = $null
+    try { $prevClip = [System.Windows.Forms.Clipboard]::GetText() } catch {}
+    try {
+      Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue | Out-Null
+      [System.Windows.Forms.Clipboard]::SetText($textToPaste)
+      Start-Sleep -Milliseconds 35
+      [JarvisWin32]::KeyVk(0x11, $false) # Ctrl down
+      Start-Sleep -Milliseconds 12
+      [JarvisWin32]::KeyVk(0x56, $false) # V down
+      Start-Sleep -Milliseconds 12
+      [JarvisWin32]::KeyVk(0x56, $true)  # V up
+      Start-Sleep -Milliseconds 12
+      [JarvisWin32]::KeyVk(0x11, $true)  # Ctrl up
+      Start-Sleep -Milliseconds 60
+      return @{ ok = $true; method = 'clipboard_paste'; length = $textToPaste.Length }
+    } finally {
+      if ($p.restoreClipboard -eq $true -and $null -ne $prevClip) {
+        try { Start-Sleep -Milliseconds 80; [System.Windows.Forms.Clipboard]::SetText($prevClip) } catch {}
+      }
+    }
+  }
   if ($p.action -eq 'press_key') {
     $vk = Resolve-Vk([string]$p.key)
     if ($vk -gt 0) {
@@ -903,6 +926,211 @@ function Invoke-AppControl($p) {
   }
   return @{ ok = $true; handle = $targetHwnd.ToInt64().ToString() }
 }
+
+function Invoke-RunPowerShell($p) {
+  $cmd = [string]$p.command
+  if ([string]::IsNullOrWhiteSpace($cmd)) {
+    throw 'PowerShell command is required.'
+  }
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $sb = [scriptblock]::Create($cmd)
+  $errOut = New-Object System.Collections.ArrayList
+  $stdOut = ''
+  $ok = $true
+  try {
+    $res = & $sb 2>&1
+    $lines = New-Object System.Collections.ArrayList
+    foreach ($item in @($res)) {
+      if ($item -is [System.Management.Automation.ErrorRecord]) {
+        $ok = $false
+        $null = $errOut.Add($item.ToString())
+      } else {
+        $null = $lines.Add(($item | Out-String).TrimEnd())
+      }
+    }
+    $stdOut = ($lines -join [Environment]::NewLine).Trim()
+    if ($stdOut.Length -gt 24000) { $stdOut = $stdOut.Substring(0, 24000) }
+  } catch {
+    $ok = $false
+    $null = $errOut.Add($_.Exception.Message)
+  }
+  $sw.Stop()
+  $stderrText = ($errOut -join [Environment]::NewLine).Trim()
+  if ($stderrText.Length -gt 8000) { $stderrText = $stderrText.Substring(0, 8000) }
+  return @{
+    ok = $ok
+    stdout = $stdOut
+    stderr = $stderrText
+    durationMs = [int]$sw.ElapsedMilliseconds
+    transport = 'warm_worker'
+  }
+}
+
+function Invoke-DiscoverInstalledApps {
+  $apps = New-Object System.Collections.ArrayList
+  $seen = @{}
+
+  function Add-AppEntry($name, $command, $source, $appId) {
+    $n = ([string]$name).Trim()
+    if ([string]::IsNullOrWhiteSpace($n) -or $n.Length -lt 2) { return }
+    $k = $n.ToLowerInvariant()
+    if ($seen.ContainsKey($k)) { return }
+    $seen[$k] = $true
+    $null = $apps.Add(@{
+      name = $n
+      command = [string]$command
+      source = [string]$source
+      appId = if ($appId) { [string]$appId } else { $null }
+    })
+  }
+
+  # 1. Start Apps (UWP, Store, PWA, pinned Windows apps)
+  try {
+    Get-StartApps | ForEach-Object {
+      Add-AppEntry $_.Name $_.Name 'uwp' $_.AppID
+    }
+  } catch {}
+
+  # 2. Start Menu .lnk shortcuts (All Users + Current User)
+  $lnkRoots = @(
+    [Environment]::GetFolderPath('CommonPrograms'),
+    [Environment]::GetFolderPath('Programs')
+  )
+  foreach ($root in $lnkRoots) {
+    if ([string]::IsNullOrWhiteSpace($root) -or -not (Test-Path $root)) { continue }
+    try {
+      Get-ChildItem -Path $root -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 400 | ForEach-Object {
+        $base = $_.BaseName
+        if ($base -notmatch '^(uninstall|remove|help|readme|manual)\b') {
+          Add-AppEntry $base $_.FullName 'start_menu' $null
+        }
+      }
+    } catch {}
+  }
+
+  # 3. Registry App Paths (HKLM + HKCU)
+  $regRoots = @(
+    'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\*',
+    'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\*'
+  )
+  foreach ($rr in $regRoots) {
+    try {
+      Get-ItemProperty -Path $rr -ErrorAction SilentlyContinue | ForEach-Object {
+        $exePath = [string]$_.'(default)'
+        $keyName = [System.IO.Path]::GetFileNameWithoutExtension([string]$_.PSChildName)
+        if (-not [string]::IsNullOrWhiteSpace($exePath) -and -not [string]::IsNullOrWhiteSpace($keyName)) {
+          $cleaned = $exePath.Trim('"')
+          Add-AppEntry $keyName $cleaned 'registry' $null
+        }
+      }
+    } catch {}
+  }
+
+  return ,$apps
+}
+
+function Invoke-FastLaunchInstalledApp($p) {
+  $query = ([string]$p.appName).Trim()
+  if ([string]::IsNullOrWhiteSpace($query)) {
+    throw 'appName is required.'
+  }
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $ql = $query.ToLowerInvariant()
+  $apps = Invoke-DiscoverInstalledApps
+
+  $best = $null
+  $bestScore = 0
+  foreach ($a in $apps) {
+    $nl = ([string]$a.name).ToLowerInvariant()
+    $score = 0
+    if ($nl -eq $ql) { $score = 100 }
+    elseif ($nl.StartsWith($ql)) { $score = 85 }
+    elseif ($nl.Contains($ql)) { $score = 70 }
+    elseif ($ql.Contains($nl) -and $nl.Length -ge 4) { $score = 55 }
+    else {
+      $tokens = $ql -split '\s+' | Where-Object { $_.Length -ge 2 }
+      if ($tokens.Count -gt 0) {
+        $hits = 0
+        foreach ($t in $tokens) { if ($nl.Contains($t)) { $hits++ } }
+        if ($hits -eq $tokens.Count) { $score = 60 }
+        elseif ($hits -gt 0) { $score = [int](40 * ($hits / $tokens.Count)) }
+      }
+    }
+    if ($score -gt $bestScore) {
+      $bestScore = $score
+      $best = $a
+    }
+  }
+
+  if ($null -eq $best -or $bestScore -lt 40) {
+    $sw.Stop()
+    return @{
+      launched = $false
+      reason = "No installed application matched '$query'."
+      durationMs = [int]$sw.ElapsedMilliseconds
+    }
+  }
+
+  $launchTarget = ''
+  if ($best.appId) {
+    $launchTarget = "shell:AppsFolder\$($best.appId)"
+    Start-Process -FilePath 'explorer.exe' -ArgumentList $launchTarget | Out-Null
+  } else {
+    $launchTarget = [string]$best.command
+    Start-Process -FilePath $launchTarget | Out-Null
+  }
+
+  $waitTimeout = if ($p.timeoutMs) { [int]$p.timeoutMs } else { 2200 }
+  $waitRes = Invoke-WaitForWindowEvent @{
+    target = $best.name
+    targetTitles = @($query, $best.name)
+    timeoutMs = $waitTimeout
+  }
+  $sw.Stop()
+  return @{
+    launched = $true
+    matchedApp = $best
+    matchScore = $bestScore
+    launchTarget = $launchTarget
+    windowMatched = [bool]$waitRes.matched
+    window = $waitRes.window
+    foregroundWindow = $waitRes.foregroundWindow
+    durationMs = [int]$sw.ElapsedMilliseconds
+  }
+}
+
+function Invoke-GetSystemStats {
+  $batPct = $null
+  $batCharging = $null
+  try {
+    $bat = Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $bat) {
+      if ($null -ne $bat.EstimatedChargeRemaining) { $batPct = [int]$bat.EstimatedChargeRemaining }
+      # BatteryStatus 2 = AC/charging
+      if ($null -ne $bat.BatteryStatus) { $batCharging = ([int]$bat.BatteryStatus -eq 2 -or [int]$bat.BatteryStatus -eq 6 -or [int]$bat.BatteryStatus -eq 7 -or [int]$bat.BatteryStatus -eq 8 -or [int]$bat.BatteryStatus -eq 9) }
+    }
+  } catch {}
+
+  $diskFreeGb = $null
+  $diskTotalGb = $null
+  $diskUsedPct = $null
+  try {
+    $disk = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='C:'" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $disk -and $disk.Size -gt 0) {
+      $diskTotalGb = [Math]::Round($disk.Size / 1GB, 1)
+      $diskFreeGb = [Math]::Round($disk.FreeSpace / 1GB, 1)
+      $diskUsedPct = [int][Math]::Round((($disk.Size - $disk.FreeSpace) / $disk.Size) * 100)
+    }
+  } catch {}
+
+  return @{
+    batteryPercent = $batPct
+    batteryCharging = $batCharging
+    diskFreeGb = $diskFreeGb
+    diskTotalGb = $diskTotalGb
+    diskUsedPct = $diskUsedPct
+  }
+}
 `;
 
 export function isWindowsHost() {
@@ -935,6 +1163,10 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
     elseif ($cmd -eq 'mouseAction') { $res = (Invoke-MouseAction $p) }
     elseif ($cmd -eq 'keyboardAction') { $res = (Invoke-KeyboardAction $p) }
     elseif ($cmd -eq 'appControl') { $res = (Invoke-AppControl $p) }
+    elseif ($cmd -eq 'runPowerShell') { $res = (Invoke-RunPowerShell $p) }
+    elseif ($cmd -eq 'discoverInstalledApps') { $res = @(Invoke-DiscoverInstalledApps) }
+    elseif ($cmd -eq 'fastLaunchInstalledApp') { $res = (Invoke-FastLaunchInstalledApp $p) }
+    elseif ($cmd -eq 'getSystemStats') { $res = (Invoke-GetSystemStats) }
     elseif ($cmd -eq 'releaseInputs') { [JarvisWin32]::ReleaseModifiersAndMouse(); $res = @{ ok = $true } }
     else { throw "Unknown worker command: $cmd" }
     $out = @{ id = $req.id; ok = $true; result = $res } | ConvertTo-Json -Depth 7 -Compress
@@ -1237,5 +1469,35 @@ export const win32Driver = {
   },
   async releaseInputs() {
     return warmWin32Worker.call('releaseInputs', {}, 3000);
+  },
+  async runPowerShell(command, timeoutMs = 10000) {
+    const safeTimeout = Math.max(1000, Math.min(30000, Number(timeoutMs || 10000)));
+    try {
+      return await warmWin32Worker.call('runPowerShell', { command: String(command || '') }, safeTimeout);
+    } catch {
+      const t0 = Date.now();
+      const { stdout, stderr } = await runPowerShellEncoded(String(command || ''), safeTimeout);
+      return {
+        ok: !stderr,
+        stdout,
+        stderr,
+        durationMs: Date.now() - t0,
+        transport: 'cold_encoded_fallback',
+      };
+    }
+  },
+  async discoverInstalledApps() {
+    const res = await warmWin32Worker.call('discoverInstalledApps', {}, 12000);
+    return Array.isArray(res) ? res : res ? [res] : [];
+  },
+  async fastLaunchInstalledApp(appName, timeoutMs = 2200) {
+    return warmWin32Worker.call(
+      'fastLaunchInstalledApp',
+      { appName: String(appName || ''), timeoutMs },
+      Math.max(4000, timeoutMs + 5000),
+    );
+  },
+  async getSystemStats() {
+    return warmWin32Worker.call('getSystemStats', {}, 5000);
   },
 };

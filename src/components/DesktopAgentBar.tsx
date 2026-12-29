@@ -1,5 +1,5 @@
 import React from 'react';
-import { OctagonAlert, Pause, Play, RotateCcw, Monitor } from 'lucide-react';
+import { OctagonAlert, Pause, Play, RotateCcw, Monitor, Volume2 } from 'lucide-react';
 import { DesktopRuntimeStatus } from '../types/jarvis';
 
 interface DesktopAgentBarProps {
@@ -9,6 +9,7 @@ interface DesktopAgentBarProps {
   onResetEmergencyStop: () => void;
   onPauseTask: (taskId: string) => void;
   onResumeTask: (taskId: string) => void;
+  onSpeakBriefing?: () => void;
 }
 
 export const DesktopAgentBar: React.FC<DesktopAgentBarProps> = ({
@@ -18,6 +19,7 @@ export const DesktopAgentBar: React.FC<DesktopAgentBarProps> = ({
   onResetEmergencyStop,
   onPauseTask,
   onResumeTask,
+  onSpeakBriefing,
 }) => {
   const caps = status?.capabilities;
   const task = status?.activeTask;
@@ -106,6 +108,16 @@ export const DesktopAgentBar: React.FC<DesktopAgentBarProps> = ({
           >
             <Play className="w-3.5 h-3.5" />
             Resume
+          </button>
+        )}
+
+        {onSpeakBriefing && (
+          <button
+            onClick={onSpeakBriefing}
+            className="px-3 py-1.5 text-xs font-medium bg-[#141B28] hover:bg-[#1C2638] text-cyan-300 border border-cyan-500/20 rounded-lg flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Volume2 className="w-3.5 h-3.5" />
+            Briefing
           </button>
         )}
 

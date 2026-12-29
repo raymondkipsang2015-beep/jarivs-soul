@@ -1,11 +1,14 @@
 import {
   AppControlParams,
   BrowserContextState,
+  DiscoveredInstalledApp,
   DisplayInfo,
+  FastLaunchResult,
   FocusedControlInfo,
   InstalledAppInfo,
   KeyboardActionParams,
   MouseActionParams,
+  PowerShellExecResult,
   StartSearchState,
   UiElementNode,
   WindowEventWaitResult,
@@ -166,6 +169,24 @@ export const electronBridgeClient = {
   },
   async listApps(): Promise<InstalledAppInfo[]> {
     return callElectronBridge('listApps');
+  },
+  async discoverInstalledApps(): Promise<DiscoveredInstalledApp[]> {
+    return callElectronBridge('discoverInstalledApps');
+  },
+  async fastLaunchInstalledApp(appName: string, timeoutMs = 2200): Promise<FastLaunchResult> {
+    return callElectronBridge('fastLaunchInstalledApp', { appName, timeoutMs });
+  },
+  async runPowerShell(command: string, timeoutMs = 10000): Promise<PowerShellExecResult> {
+    return callElectronBridge('runPowerShell', { command, timeoutMs });
+  },
+  async getSystemStats(): Promise<{
+    batteryPercent?: number | null;
+    batteryCharging?: boolean | null;
+    diskFreeGb?: number | null;
+    diskTotalGb?: number | null;
+    diskUsedPct?: number | null;
+  } | null> {
+    return callElectronBridge('getSystemStats');
   },
   async queryUiaElements(maxElements = 75): Promise<UiElementNode[]> {
     return callElectronBridge('queryUia', { maxElements });

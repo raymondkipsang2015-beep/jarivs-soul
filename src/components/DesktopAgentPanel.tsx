@@ -835,6 +835,9 @@ export const DesktopAgentPanel: React.FC<DesktopAgentPanelProps> = ({
                     {activeTask.pendingApproval.targetWindow && (
                       <div>Target Window: {activeTask.pendingApproval.targetWindow}</div>
                     )}
+                    <div className="text-cyan-300/90 pt-0.5">
+                      Voice: say &ldquo;Approve&rdquo;, &ldquo;Approve for this task&rdquo;, &ldquo;Deny&rdquo;, or &ldquo;Emergency stop&rdquo;.
+                    </div>
                   </div>
                 </div>
               </div>

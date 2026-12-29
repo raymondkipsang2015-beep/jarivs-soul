@@ -281,3 +281,163 @@ export function sanitizeTaskTextForPersistence(text: string): string {
     .replace(/(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|Bearer\s+[0-9A-Za-z._-]{16,})/gi, '[REDACTED_SECRET]')
     .slice(0, 400);
 }
+
+const PS_DESTRUCTIVE_PATTERNS = [
+  /\bRemove-Item\b/i,
+  /\bClear-Content\b/i,
+  /\bClear-RecycleBin\b/i,
+  /\bFormat-Volume\b/i,
+  /\brm\s+/i,
+  /\bdel\s+/i,
+  /\berase\s+/i,
+  /\brmdir\b/i,
+  /\brd\s+/i,
+];
+
+const PS_INSTALL_PATTERNS = [
+  /\bwinget\b/i,
+  /\bchoco\b/i,
+  /\bscoop\b/i,
+  /\bmsiexec\b/i,
+  /\bInstall-Module\b/i,
+  /\bInstall-Package\b/i,
+  /\bUninstall-(Module|Package|WindowsCapability)\b/i,
+  /\bnpm\s+install\s+-g\b/i,
+  /\bpip\s+install\b/i,
+];
+
+const PS_ELEVATED_OR_SYSTEM_PATTERNS = [
+  /\breg\s+(add|delete|import|restore|load|unload)\b/i,
+  /\bregedit\b/i,
+  /\b(Set|New|Remove)-ItemProperty\b.*HK(LM|CU|CR|U):/i,
+  /\bnetsh\b/i,
+  /\bbcdedit\b/i,
+  /\bdiskpart\b/i,
+  /\bshutdown\b/i,
+  /\bRestart-Computer\b/i,
+  /\bStop-Computer\b/i,
+  /\bStop-Service\b/i,
+  /\bDisable-(WindowsOptionalFeature|NetAdapter|LocalUser|ScheduledTask)\b/i,
+  /\bSet-ExecutionPolicy\b/i,
+  /\bSet-NetFirewall/i,
+  /\bsc(\.exe)?\s+(stop|delete|config)\b/i,
+  /\bschtasks\b/i,
+  /\bvssadmin\b/i,
+  /-Verb\s+RunAs\b/i,
+  /\bInvoke-Command\b/i,
+  /\bEnter-PSSession\b/i,
+];
+
+const PS_DOWNLOAD_EXEC_PATTERNS = [
+  /\biex\b/i,
+  /\bInvoke-Expression\b/i,
+  /\bDownloadString\b/i,
+  /\bDownloadFile\b/i,
+  /\bStart-BitsTransfer\b/i,
+  /\b(irm|iwr|Invoke-WebRequest|Invoke-RestMethod|curl|wget)\b.*\|\s*(iex|Invoke-Expression|powershell|pwsh|cmd|bash)/i,
+  /-(enc|encodedcommand)\b/i,
+  /\bFromBase64String\b/i,
+  /\[ScriptBlock\]::Create/i,
+  /\bcertutil\b/i,
+  /\bbitsadmin\b/i,
+];
+
+const PS_SECRET_ACCESS_PATTERNS = [
+  /\.env\b/i,
+  /\$env:/i,
+  /\bGet-(ChildItem|Item)\s+env:/i,
+  /\bGet-Credential\b/i,
+  /\bConvertFrom-SecureString\b/i,
+  /\bcmdkey\b/i,
+  /\bmimikatz\b/i,
+  /\blsass\b/i,
+  /\b(password|apikey|api_key|secret_key|bearer|access_token)\b/i,
+];
+
+const PS_FILE_WRITE_PATTERNS = [
+  /\b(Set-Content|Out-File|Add-Content|New-Item|Rename-Item|Move-Item)\b/i,
+  /\b(sc|ac)\s+/i,
+  /\s>>?\s*[^\s&|]+/,
+];
+
+export function classifyPowerShellCommandSafety(command: string): SafetyEvaluation {
+  const cmd = String(command || '').trim();
+  if (!cmd) {
+    return {
+      riskLevel: 'blocked',
+      category: 'system_command',
+      reason: 'PowerShell command cannot be empty.',
+      requiresApproval: true,
+    };
+  }
+  if (cmd.length > 4000) {
+    return {
+      riskLevel: 'requires_approval',
+      category: 'system_command',
+      reason: 'Command exceeds 4000 characters and requires explicit approval.',
+      requiresApproval: true,
+    };
+  }
+
+  if (PS_DOWNLOAD_EXEC_PATTERNS.some((p) => p.test(cmd))) {
+    return {
+      riskLevel: 'requires_approval',
+      category: 'security_settings',
+      reason: 'Dynamic script execution, encoded commands, or download-and-execute patterns require explicit user approval.',
+      requiresApproval: true,
+    };
+  }
+
+  if (PS_SECRET_ACCESS_PATTERNS.some((p) => p.test(cmd))) {
+    return {
+      riskLevel: 'requires_approval',
+      category: 'private_data',
+      reason: 'Accessing environment variables, secrets, credentials, or .env files requires explicit approval.',
+      requiresApproval: true,
+    };
+  }
+
+  if (PS_DESTRUCTIVE_PATTERNS.some((p) => p.test(cmd))) {
+    return {
+      riskLevel: 'requires_approval',
+      category: 'delete_files',
+      reason: 'File, directory, or data deletion command requires explicit approval.',
+      requiresApproval: true,
+    };
+  }
+
+  if (PS_INSTALL_PATTERNS.some((p) => p.test(cmd))) {
+    return {
+      riskLevel: 'requires_approval',
+      category: 'install_software',
+      reason: 'Installing or uninstalling software packages requires explicit approval.',
+      requiresApproval: true,
+    };
+  }
+
+  if (PS_ELEVATED_OR_SYSTEM_PATTERNS.some((p) => p.test(cmd))) {
+    return {
+      riskLevel: 'requires_approval',
+      category: 'system_command',
+      reason: 'Elevated, registry, service, network, firewall, or power command requires explicit approval.',
+      requiresApproval: true,
+    };
+  }
+
+  if (PS_FILE_WRITE_PATTERNS.some((p) => p.test(cmd))) {
+    return {
+      riskLevel: 'requires_approval',
+      category: 'system_command',
+      reason: 'Creating, moving, renaming, or overwriting files via PowerShell requires explicit approval.',
+      requiresApproval: true,
+    };
+  }
+
+  return {
+    riskLevel: 'safe',
+    category: 'read_only',
+    reason: 'Non-destructive read-only or benign local PowerShell command.',
+    requiresApproval: false,
+  };
+}
+

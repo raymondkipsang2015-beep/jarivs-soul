@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, globalShortcut, ipcMain, screen, shell } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, globalShortcut, ipcMain, screen, session, shell } from 'electron';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -334,6 +334,20 @@ async function handleBridgeAction(method, payload = {}) {
       return win32Driver.isWindowsHost()
         ? win32Driver.appControl({ action: 'list_apps' })
         : [];
+    case 'discoverInstalledApps':
+      return win32Driver.isWindowsHost() ? win32Driver.discoverInstalledApps() : [];
+    case 'fastLaunchInstalledApp':
+      if (!win32Driver.isWindowsHost()) {
+        throw new Error('Installed app fast launcher requires Windows.');
+      }
+      return win32Driver.fastLaunchInstalledApp(payload.appName, payload.timeoutMs);
+    case 'runPowerShell':
+      if (!win32Driver.isWindowsHost()) {
+        throw new Error('Fast PowerShell runner requires Windows.');
+      }
+      return win32Driver.runPowerShell(payload.command, payload.timeoutMs);
+    case 'getSystemStats':
+      return win32Driver.isWindowsHost() ? win32Driver.getSystemStats() : null;
     case 'queryUia':
       return win32Driver.isWindowsHost()
         ? win32Driver.queryUiaElements(payload.maxElements || 75)
@@ -842,6 +856,28 @@ app.whenReady().then(async () => {
   if (win32Driver.isWindowsHost()) {
     void win32Driver.warmUp().catch(() => undefined);
   }
+  const allowedPermissions = new Set(['media', 'audioCapture', 'mediaKeySystem', 'display-capture']);
+  const isTrustedOrigin = (rawUrl) => {
+    try {
+      return new URL(rawUrl).origin === SERVER_ORIGIN;
+    } catch {
+      return false;
+    }
+  };
+  session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+    if (!allowedPermissions.has(permission)) return false;
+    const candidate = requestingOrigin || webContents?.getURL() || '';
+    return isTrustedOrigin(candidate);
+  });
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    if (!allowedPermissions.has(permission)) {
+      callback(false);
+      return;
+    }
+    const candidate = details?.requestingUrl || webContents?.getURL() || '';
+    callback(isTrustedOrigin(candidate));
+  });
+
   await startLocalHttpBridge();
   registerIpcHandlers();
   createWindow();

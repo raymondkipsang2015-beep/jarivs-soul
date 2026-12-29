@@ -8,6 +8,8 @@ import {
   ArrowRight,
   ArrowUp,
   Camera,
+  Ear,
+  EarOff,
   Eye,
   Footprints,
   Hand,
@@ -37,9 +39,12 @@ interface SoulCoreViewportProps {
   audioLevelRef: React.MutableRefObject<number>;
   liveConnected: boolean;
   liveConnecting: boolean;
+  handsFreeEnabled?: boolean;
+  handsFreeSupported?: boolean;
   visionMode: 'off' | 'screen' | 'camera';
   autoSpeak: boolean;
   onToggleLive: () => void;
+  onToggleHandsFree?: () => void;
   onToggleVision: (mode: 'screen' | 'camera') => void;
   onToggleAutoSpeak: () => void;
   soulName: string;
@@ -94,9 +99,12 @@ export const SoulCoreViewport: React.FC<SoulCoreViewportProps> = ({
   audioLevelRef,
   liveConnected,
   liveConnecting,
+  handsFreeEnabled = false,
+  handsFreeSupported = true,
   visionMode,
   autoSpeak,
   onToggleLive,
+  onToggleHandsFree,
   onToggleVision,
   onToggleAutoSpeak,
   soulName,
@@ -807,6 +815,26 @@ export const SoulCoreViewport: React.FC<SoulCoreViewportProps> = ({
                     : 'Start Live Voice'}
               </span>
             </button>
+
+            {onToggleHandsFree && (
+              <button
+                onClick={onToggleHandsFree}
+                disabled={!handsFreeSupported}
+                title={
+                  handsFreeSupported
+                    ? `Hands-Free wake word ("Hey ${soulName || 'Jarvis'}"), spoken approvals, and emergency stop`
+                    : 'Wake-word speech recognition is unavailable in this browser'
+                }
+                className={`flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 disabled:pointer-events-none ${
+                  handsFreeEnabled
+                    ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/45 hover:bg-cyan-500/30'
+                    : 'bg-[#171E2C] text-slate-300 border-white/10 hover:text-white hover:border-white/20'
+                }`}
+              >
+                {handsFreeEnabled ? <Ear className="w-3.5 h-3.5" /> : <EarOff className="w-3.5 h-3.5" />}
+                <span>{handsFreeEnabled ? (liveConnected ? 'Hands-Free Live' : 'Wake Armed') : 'Hands-Free'}</span>
+              </button>
+            )}
 
             <button
               onClick={() => onToggleVision('screen')}

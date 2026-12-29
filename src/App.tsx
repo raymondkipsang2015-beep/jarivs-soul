@@ -29,6 +29,17 @@ import {
 } from './lib/firebase';
 import { float32ToPcm16Base64, PcmAudioPlayer } from './lib/liveAudio';
 import { playErrorWarningBeep } from './lib/orbAudio';
+import {
+  isWakeWordSupported,
+  playWakeChime,
+  speakSystemCue,
+  startStandbySpeechListener,
+} from './lib/handsFreeVoice';
+import {
+  describeApprovalForSpeech,
+  matchDesktopVoiceControl,
+  matchWakePhrase,
+} from '../shared/voiceCommands';
 import { NeuralOrbCanvas } from './components/NeuralOrbCanvas';
 import { OrbCompactMenuWindow } from './components/OrbCompactMenuWindow';
 import { SoulCoreViewport } from './components/SoulCoreViewport';
@@ -102,6 +113,7 @@ const LS_KEYS = {
   tasks: 'jarvis_soul_v1_tasks',
   messages: 'jarvis_soul_v1_messages',
   desktopTasks: 'jarvis_soul_v1_desktop_tasks',
+  handsFree: 'jarvis_soul_v1_hands_free',
 };
 
 function makeId(prefix: string): string {
@@ -182,6 +194,10 @@ export default function App() {
   const [autoSpeak, setAutoSpeak] = useState(false);
   const [liveConnected, setLiveConnected] = useState(false);
   const [liveConnecting, setLiveConnecting] = useState(false);
+  const [handsFreeSupported] = useState<boolean>(() => isWakeWordSupported());
+  const [handsFreeEnabled, setHandsFreeEnabled] = useState<boolean>(() =>
+    readLocal(LS_KEYS.handsFree, false),
+  );
   const [liveTranscriptUser, setLiveTranscriptUser] = useState('');
   const [liveTranscriptAssistant, setLiveTranscriptAssistant] = useState('');
   const [visionMode, setVisionMode] = useState<'off' | 'screen' | 'camera'>('off');
@@ -194,6 +210,16 @@ export default function App() {
   const [desktopTasksHistory, setDesktopTasksHistory] = useState<PersistedDesktopTask[]>(() =>
     readLocal(LS_KEYS.desktopTasks, []),
   );
+  const desktopStatusRef = useRef<DesktopRuntimeStatus | null>(null);
+  desktopStatusRef.current = desktopStatus;
+  const handsFreeEnabledRef = useRef<boolean>(handsFreeEnabled);
+  handsFreeEnabledRef.current = handsFreeEnabled;
+  const pendingWakeCommandRef = useRef<string>('');
+  const lastAnnouncedApprovalIdRef = useRef<string | null>(null);
+  const lastStandbyControlAtRef = useRef<number>(0);
+  const lastStandbyControlKeyRef = useRef<string>('');
+  const toggleLiveSessionRef = useRef<() => Promise<void>>(async () => undefined);
+  const wakeTriggeredAtRef = useRef<number>(0);
   const [orbState, setOrbState] = useState<OrbStateSnapshot>(DEFAULT_ORB_STATE);
   const [orbSettings, setOrbSettings] = useState<OrbSettings>(DEFAULT_ORB_SETTINGS);
   const [webOrbMenuOpen, setWebOrbMenuOpen] = useState(false);
@@ -264,6 +290,10 @@ export default function App() {
     if (!user) writeLocal(LS_KEYS.desktopTasks, desktopTasksHistory);
   }, [desktopTasksHistory, user]);
 
+  useEffect(() => {
+    writeLocal(LS_KEYS.handsFree, handsFreeEnabled);
+  }, [handsFreeEnabled]);
+
   const syncDesktopTaskToVault = useCallback(async (task: DesktopTaskRecord) => {
     const stepsSummary = task.steps
       .map((s) => `${s.index}. [${s.status}] ${s.title}${s.verificationSummary ? ` (${s.verificationSummary})` : ''}`)
@@ -319,10 +349,21 @@ export default function App() {
         };
         if (parsed.status) {
           setDesktopStatus(parsed.status);
-          if (parsed.status.activeTask?.status === 'running') {
+          const activeT = parsed.status.activeTask;
+          if (activeT?.status === 'running') {
             setPresenceState('executing');
-          } else if (parsed.status.activeTask && parsed.status.activeTask.status !== 'awaiting_approval') {
+          } else if (activeT && activeT.status !== 'awaiting_approval') {
             setPresenceState((curr) => (curr === 'executing' ? 'idle' : curr));
+          }
+          const pending = activeT?.pendingApproval;
+          if (
+            handsFreeEnabledRef.current &&
+            pending?.id &&
+            pending.status === 'pending' &&
+            lastAnnouncedApprovalIdRef.current !== pending.id
+          ) {
+            lastAnnouncedApprovalIdRef.current = pending.id;
+            speakSystemCue(describeApprovalForSpeech(pending.summary || 'Sensitive desktop action'));
           }
         }
         if (parsed.task) {
@@ -346,8 +387,28 @@ export default function App() {
       }).catch(() => undefined);
     });
 
+    const proactiveEs = new EventSource('/api/proactive/stream');
+    proactiveEs.onmessage = (event) => {
+      try {
+        const payload = JSON.parse(event.data) as {
+          type?: string;
+          alert?: { title?: string; message?: string };
+          briefing?: { text?: string };
+        };
+        if (!handsFreeEnabledRef.current) return;
+        if (payload.type === 'alert' && payload.alert?.message) {
+          speakSystemCue(`${payload.alert.title || 'System alert'}. ${payload.alert.message}`);
+        } else if (payload.type === 'briefing' && payload.briefing?.text) {
+          speakSystemCue(payload.briefing.text);
+        }
+      } catch {
+        // ignore malformed SSE chunk
+      }
+    };
+
     return () => {
       es.close();
+      proactiveEs.close();
       unsubElectronStop?.();
     };
   }, [syncDesktopTaskToVault]);
@@ -1491,7 +1552,9 @@ export default function App() {
           data?: string;
           text?: string;
           error?: string;
-          action?: { type: string; args: Record<string, unknown> };
+          message?: string;
+          approvalId?: string;
+          action?: string | { type: string; args: Record<string, unknown> };
         };
         try {
           msg = JSON.parse(String(event.data || '{}')) as typeof msg;
@@ -1503,6 +1566,12 @@ export default function App() {
           setLiveConnecting(false);
           setLiveConnected(true);
           setPresenceState('listening');
+
+          const queuedWakeCmd = pendingWakeCommandRef.current.trim();
+          if (queuedWakeCmd && ws.readyState === WebSocket.OPEN) {
+            pendingWakeCommandRef.current = '';
+            ws.send(JSON.stringify({ type: 'text', text: queuedWakeCmd }));
+          }
 
           const inputCtx = new AudioContext({ sampleRate: 16000 });
           inputAudioCtxRef.current = inputCtx;
@@ -1582,19 +1651,30 @@ export default function App() {
             });
           }
           setPresenceState('listening');
-        } else if (msg.type === 'toolAction' && msg.action) {
+        } else if (msg.type === 'desktopPrompt' && msg.text) {
+          if (!msg.approvalId || lastAnnouncedApprovalIdRef.current !== msg.approvalId) {
+            if (msg.approvalId) lastAnnouncedApprovalIdRef.current = msg.approvalId;
+            speakSystemCue(msg.text);
+          }
+        } else if (msg.type === 'voiceControl' && typeof msg.action === 'string') {
+          if (msg.message) speakSystemCue(msg.message);
+          if (msg.action === 'sleep') {
+            stopLiveSession();
+          }
+        } else if (msg.type === 'toolAction' && msg.action && typeof msg.action === 'object') {
+          const toolAction = msg.action;
           setPresenceState('executing');
-          const labels = await executeToolActions([msg.action]);
+          const labels = await executeToolActions([toolAction]);
           const proposedRun =
-            msg.action.type === 'skill_pipeline_proposal'
-              ? (msg.action.args.run as PipelineRun | undefined)
+            toolAction.type === 'skill_pipeline_proposal'
+              ? (toolAction.args.run as PipelineRun | undefined)
               : undefined;
           liveTurnStepsRef.current.push({
             step: liveTurnStepsRef.current.length + 1,
-            kind: msg.action.type,
-            title: labels[0] || msg.action.type,
+            kind: toolAction.type,
+            title: labels[0] || toolAction.type,
             status: proposedRun ? 'awaiting_approval' : 'completed',
-            input: proposedRun ? { goal: proposedRun.goal } : msg.action.args,
+            input: proposedRun ? { goal: proposedRun.goal } : toolAction.args,
             pipelineRunId: proposedRun?.id,
           });
         } else if (msg.type === 'error') {
@@ -1635,12 +1715,137 @@ export default function App() {
       stopLiveSession();
     }
   };
+  toggleLiveSessionRef.current = toggleLiveSession;
+
+  const toggleHandsFree = useCallback(() => {
+    if (!handsFreeSupported) {
+      setErrorBanner('Hands-Free wake word requires a browser with Speech Recognition support.');
+      return;
+    }
+    setErrorBanner(null);
+    setHandsFreeEnabled((prev) => {
+      const next = !prev;
+      speakSystemCue(
+        next
+          ? `Hands-free mode armed. Say Hey ${soulRef.current.name || 'Jarvis'} anytime.`
+          : 'Hands-free mode off.',
+      );
+      return next;
+    });
+  }, [handsFreeSupported]);
+
+  // Standby wake-word & spoken approval/emergency-stop listener (active when Live Voice is off)
+  useEffect(() => {
+    if (!handsFreeEnabled || !handsFreeSupported || liveConnected || liveConnecting) {
+      return;
+    }
+
+    const handle = startStandbySpeechListener({
+      onTranscript: (text, isFinal) => {
+        const status = desktopStatusRef.current;
+        const activeTask = status?.activeTask;
+        const hasPendingApproval = Boolean(activeTask?.pendingApproval?.status === 'pending');
+        const hasActiveTask = Boolean(
+          activeTask &&
+            (activeTask.status === 'running' ||
+              activeTask.status === 'paused' ||
+              activeTask.status === 'awaiting_approval'),
+        );
+
+        const voiceAction = matchDesktopVoiceControl(text, {
+          hasPendingApproval,
+          hasActiveTask,
+          emergencyStopped: status?.emergencyStopped,
+        });
+        if (voiceAction) {
+          const now = Date.now();
+          const key = `${voiceAction}:${activeTask?.pendingApproval?.id || activeTask?.id || 'global'}`;
+          if (key === lastStandbyControlKeyRef.current && now - lastStandbyControlAtRef.current < 2500) {
+            return;
+          }
+          lastStandbyControlKeyRef.current = key;
+          lastStandbyControlAtRef.current = now;
+
+          if (voiceAction === 'emergency_stop') {
+            speakSystemCue('Emergency stop activated.');
+            void fetch('/api/desktop/emergency-stop', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ reason: 'Spoken emergency stop in hands-free mode' }),
+            }).catch(() => undefined);
+          } else if (voiceAction === 'reset_emergency') {
+            speakSystemCue('Emergency stop cleared.');
+            void fetch('/api/desktop/emergency-reset', { method: 'POST' }).catch(() => undefined);
+          } else if (voiceAction === 'approve' && activeTask?.id) {
+            speakSystemCue('Approved. Continuing.');
+            void fetch(`/api/desktop/agent/${encodeURIComponent(activeTask.id)}/approve`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ approved: true, approveAllSafeForTask: false }),
+            }).catch(() => undefined);
+          } else if (voiceAction === 'approve_safe_task' && activeTask?.id) {
+            speakSystemCue('Approved for this task.');
+            void fetch(`/api/desktop/agent/${encodeURIComponent(activeTask.id)}/approve`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ approved: true, approveAllSafeForTask: true }),
+            }).catch(() => undefined);
+          } else if (voiceAction === 'deny' && activeTask?.id) {
+            speakSystemCue('Action rejected and stopped.');
+            void fetch(`/api/desktop/agent/${encodeURIComponent(activeTask.id)}/approve`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ approved: false, approveAllSafeForTask: false }),
+            }).catch(() => undefined);
+          } else if (voiceAction === 'pause' && activeTask?.id) {
+            speakSystemCue('Task paused.');
+            void fetch(`/api/desktop/agent/${encodeURIComponent(activeTask.id)}/pause`, {
+              method: 'POST',
+            }).catch(() => undefined);
+          } else if (voiceAction === 'resume' && activeTask?.id) {
+            speakSystemCue('Task resumed.');
+            void fetch(`/api/desktop/agent/${encodeURIComponent(activeTask.id)}/resume`, {
+              method: 'POST',
+            }).catch(() => undefined);
+          }
+          return;
+        }
+
+        const wake = matchWakePhrase(text, soulRef.current.name);
+        if (!wake.matched) return;
+        const now = Date.now();
+        if (now - wakeTriggeredAtRef.current < 1800) return;
+
+        // Wait briefly for final utterance if user is still speaking a trailing command
+        if (!isFinal && wake.trailingCommand.length > 0 && wake.trailingCommand.length < 18) {
+          return;
+        }
+
+        wakeTriggeredAtRef.current = now;
+        pendingWakeCommandRef.current = wake.trailingCommand;
+        playWakeChime();
+        void toggleLiveSessionRef.current();
+      },
+      onError: (code) => {
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          setHandsFreeEnabled(false);
+          setErrorBanner('Microphone permission blocked for Hands-Free wake mode.');
+        }
+      },
+    });
+
+    return () => {
+      handle?.stop();
+    };
+  }, [handsFreeEnabled, handsFreeSupported, liveConnected, liveConnecting]);
 
   orbCommandHandlerRef.current = (cmd: OrbMenuCommand) => {
     if (cmd === 'open-chat') {
       setActiveTab('companion');
     } else if (cmd === 'activate-voice') {
       void toggleLiveSession();
+    } else if (cmd === 'toggle-hands-free') {
+      toggleHandsFree();
     } else if (cmd === 'stop-operation') {
       if (liveConnected || liveConnecting) {
         stopLiveSession();
@@ -1851,6 +2056,20 @@ export default function App() {
                   method: 'POST',
                 }).catch(() => undefined);
               }}
+              onSpeakBriefing={() => {
+                void fetch('/api/proactive/briefing', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({}),
+                })
+                  .then((r) => r.json())
+                  .then((data: { briefing?: { text?: string } }) => {
+                    if (data.briefing?.text) {
+                      speakSystemCue(data.briefing.text);
+                    }
+                  })
+                  .catch(() => undefined);
+              }}
             />
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 flex-1 min-h-0">
             {/* Left/Center Stage: 3D Jarvis-Soul Embodied Presence */}
@@ -1860,9 +2079,12 @@ export default function App() {
                 audioLevelRef={audioLevelRef}
                 liveConnected={liveConnected}
                 liveConnecting={liveConnecting}
+                handsFreeEnabled={handsFreeEnabled}
+                handsFreeSupported={handsFreeSupported}
                 visionMode={visionMode}
                 autoSpeak={autoSpeak}
                 onToggleLive={() => void toggleLiveSession()}
+                onToggleHandsFree={toggleHandsFree}
                 onToggleVision={(mode) => void toggleVision(mode)}
                 onToggleAutoSpeak={() => setAutoSpeak((v) => !v)}
                 soulName={soul.name || 'Jarvis-Soul'}

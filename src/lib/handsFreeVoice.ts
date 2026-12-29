@@ -1,0 +1,176 @@
+export interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+  confidence: number;
+}
+
+export interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  length: number;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+export interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: SpeechRecognitionResultLike;
+  };
+}
+
+export interface SpeechRecognitionLike {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+  abort(): void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return w.SpeechRecognition || w.webkitSpeechRecognition || null;
+}
+
+export function isWakeWordSupported(): boolean {
+  return Boolean(getSpeechRecognitionCtor());
+}
+
+export function playWakeChime(): void {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    const now = ctx.currentTime;
+    osc.frequency.setValueAtTime(520, now);
+    osc.frequency.exponentialRampToValueAtTime(840, now + 0.09);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.exponentialRampToValueAtTime(0.08, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.18);
+    window.setTimeout(() => {
+      void ctx.close().catch(() => undefined);
+    }, 300);
+  } catch {
+    // ignore audio chime errors
+  }
+}
+
+export function speakSystemCue(text: string): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  const clean = text.trim();
+  if (!clean) return;
+  try {
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(clean);
+    utter.rate = 1.04;
+    utter.pitch = 1.0;
+    utter.volume = 0.92;
+    window.speechSynthesis.speak(utter);
+  } catch {
+    // ignore speech synthesis errors
+  }
+}
+
+export interface StandbyListenerHandle {
+  stop: () => void;
+}
+
+export function startStandbySpeechListener(options: {
+  onTranscript: (text: string, isFinal: boolean) => void;
+  onError?: (errorCode: string) => void;
+}): StandbyListenerHandle | null {
+  const Ctor = getSpeechRecognitionCtor();
+  if (!Ctor) return null;
+
+  let active = true;
+  let restartTimer: number | null = null;
+  let recognition: SpeechRecognitionLike | null = null;
+
+  const scheduleRestart = (delayMs = 350) => {
+    if (!active || restartTimer !== null) return;
+    restartTimer = window.setTimeout(() => {
+      restartTimer = null;
+      if (active) startOnce();
+    }, delayMs);
+  };
+
+  const startOnce = () => {
+    if (!active) return;
+    try {
+      recognition = new Ctor();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.lang = 'en-US';
+
+      recognition.onresult = (event) => {
+        if (!active) return;
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const result = event.results[i];
+          const text = result?.[0]?.transcript?.trim();
+          if (text) {
+            options.onTranscript(text, Boolean(result.isFinal));
+          }
+        }
+      };
+
+      recognition.onerror = (event) => {
+        const code = event?.error || 'unknown';
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          active = false;
+          options.onError?.(code);
+          return;
+        }
+        if (code !== 'no-speech' && code !== 'aborted') {
+          options.onError?.(code);
+        }
+      };
+
+      recognition.onend = () => {
+        recognition = null;
+        if (active) scheduleRestart(400);
+      };
+
+      recognition.start();
+    } catch {
+      scheduleRestart(900);
+    }
+  };
+
+  startOnce();
+
+  return {
+    stop: () => {
+      active = false;
+      if (restartTimer !== null) {
+        window.clearTimeout(restartTimer);
+        restartTimer = null;
+      }
+      if (recognition) {
+        recognition.onresult = null;
+        recognition.onerror = null;
+        recognition.onend = null;
+        try {
+          recognition.abort();
+        } catch {
+          // ignore abort errors
+        }
+        recognition = null;
+      }
+    },
+  };
+}

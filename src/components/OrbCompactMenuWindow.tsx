@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Ear,
   Eye,
   MessageSquare,
   Mic,
@@ -234,6 +235,15 @@ export const OrbCompactMenuWindow: React.FC<OrbCompactMenuWindowProps> = ({
             <span>
               {orbState.activeCounts.listening > 0 ? 'Stop Microphone' : 'Activate Microphone'}
             </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => dispatchCommand('toggle-hands-free')}
+            className="w-full flex items-center gap-2.5 px-2.5 py-1.5 text-xs text-slate-200 hover:text-white hover:bg-white/10 rounded-lg transition-colors cursor-pointer"
+          >
+            <Ear className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+            <span>Toggle Hands-Free Wake</span>
           </button>
 
           <button

@@ -43,7 +43,11 @@ import {
 import { classifyDesktopFailure, runUltronRecovery } from './ultronRecovery';
 import { appCatalogue } from './appCatalogue';
 import { getLatestLaunchTelemetry, getRecentLaunchTelemetry } from './launchMetrics';
-import { runAiGuiAppLaunch, subscribeLaunchTelemetry } from './guiToolRegistry';
+import {
+  runAiGuiAppLaunch,
+  smartLaunchAnyInstalledApp,
+  subscribeLaunchTelemetry,
+} from './guiToolRegistry';
 import { orbStateController } from '../orbStateController';
 
 const MAX_AGENT_STEPS = 40;
@@ -499,7 +503,20 @@ export async function executeDirectKeyboardAction(
       }
 
       if (isElectronBridgeConnected()) {
-        await electronBridgeClient.keyboardAction(params);
+        const shouldFastPaste =
+          params.action === 'paste_text' ||
+          (params.action === 'type_text' &&
+            typeof params.text === 'string' &&
+            (params.text.length > 120 || params.text.includes('\n')));
+        if (shouldFastPaste && typeof params.text === 'string') {
+          await electronBridgeClient.keyboardAction({
+            ...params,
+            action: 'paste_text',
+            restoreClipboard: params.restoreClipboard ?? true,
+          });
+        } else {
+          await electronBridgeClient.keyboardAction(params);
+        }
       } else if (playwrightDriver.hasActivePage() || detectChromiumExecutable()) {
         if (params.action === 'type_text' && params.text) {
           await playwrightDriver.typeText(params.text);
@@ -985,6 +1002,13 @@ async function planNextDesktopStep(
     ? `FOCUSED CONTROL: type="${snapshot.focusedControl.controlType}" name="${snapshot.focusedControl.name}" hasKeyboardFocus=${snapshot.focusedControl.hasKeyboardFocus} enabled=${snapshot.focusedControl.isEnabled} process="${snapshot.focusedControl.processName}"`
     : 'FOCUSED CONTROL: Unknown';
 
+  const blockingDialog = detectBlockingDialog(snapshot);
+  const blockerSummary = blockingDialog
+    ? `BLOCKING DIALOG/POPUP DETECTED (${blockingDialog.kind}, autoDismissSafe=${blockingDialog.autoDismissSafe}): ${blockingDialog.reason}\nSafe buttons available: ${
+        blockingDialog.safeButtons.map((b) => `"${b.label}" @ (${b.x},${b.y})`).join(', ') || 'None'
+      }`
+    : '';
+
   const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
   if (snapshot?.imageDataUrl && snapshot.imageDataUrl.includes(',')) {
     const [hdr, b64] = snapshot.imageDataUrl.split(',');
@@ -999,6 +1023,7 @@ async function planNextDesktopStep(
       `RUNTIME CAPABILITIES: electronConnected=${caps.electronConnected}, windowsNative=${caps.windowsNativeAvailable}, playwrightAvailable=${caps.playwrightAvailable}, browserVision=${caps.browserVisionAvailable}`,
       `ACTIVE WINDOW: ${snapshot?.activeWindow ? `"${snapshot.activeWindow.title}" (${snapshot.activeWindow.processName})` : 'None'}`,
       focusedCtrl,
+      blockerSummary,
       `VISIBLE WINDOWS:\n${windowList}`,
       `OPEN BROWSERS & TABS:\n${browserContextSummary}`,
       readingSummary,
@@ -1200,10 +1225,14 @@ export function startAutonomousDesktopTask(
 
 const ACTIONS_NEEDING_VISION = new Set<string>([
   'launch_app',
+  'focus_window',
   'browser_navigate',
   'browser_search_bing',
   'browser_switch_tab',
   'browser_open_link_new_tab',
+  'mouse_click',
+  'type_text',
+  'hotkey',
   'scroll_page',
   'mouse_scroll',
   'observe',
@@ -1728,4 +1757,315 @@ export function listDesktopTasks(): DesktopTaskRecord[] {
 
 export function getDesktopTask(taskId: string): DesktopTaskRecord | null {
   return desktopTasksStore.get(taskId) || null;
+}
+
+export interface SafeDialogButton {
+  elementId: string;
+  label: string;
+  x: number;
+  y: number;
+}
+
+export interface BlockingDialogDetection {
+  kind: 'uac_or_security' | 'browser_popup' | 'modal_dialog';
+  reason: string;
+  autoDismissSafe: boolean;
+  safeButtons: SafeDialogButton[];
+}
+
+const UAC_OR_SECURITY_TITLE_RE =
+  /user account control|smartscreen|windows security|security warning|do you want to allow|run as administrator/i;
+
+const POPUP_CONTEXT_RE =
+  /restore pages|didn't shut down correctly|sign in to sync|make .* default|notifications|cookies|accept all|welcome|what's new|update available|try again|dialog|prompt|confirm|continue|notice|reminder/i;
+
+const SAFE_BUTTON_LABEL_RE =
+  /^(ok|okay|got it|continue|skip|not now|no thanks|dismiss|close|later|maybe later|cancel|try again|restore|accept|i understand|done)$/i;
+
+const DANGEROUS_BUTTON_LABEL_RE =
+  /delete|remove|uninstall|erase|format|reset|wipe|destroy|buy|pay|checkout|purchase|order|send|post|publish|allow|yes,?\s*allow|grant|authorize|submit/i;
+
+export function detectBlockingDialog(
+  snapshot: PerceptionSnapshot | null | undefined,
+): BlockingDialogDetection | null {
+  if (!snapshot) return null;
+
+  const title = snapshot.activeWindow?.title || '';
+  const ocr = snapshot.ocrTextSummary || '';
+  const combined = `${title}\n${ocr}`;
+
+  const isSecurity = UAC_OR_SECURITY_TITLE_RE.test(combined);
+  const safeButtons: SafeDialogButton[] = [];
+
+  for (const el of snapshot.elements || []) {
+    const t = (el.type || '').toLowerCase();
+    if (t !== 'button' && t !== 'menuitem' && t !== 'link' && t !== 'text') continue;
+    const label = (el.label || '').trim();
+    if (!label || label.length > 32) continue;
+    if (DANGEROUS_BUTTON_LABEL_RE.test(label)) continue;
+    if (SAFE_BUTTON_LABEL_RE.test(label)) {
+      safeButtons.push({
+        elementId: el.id,
+        label,
+        x: Math.round(el.bounds.x + el.bounds.width / 2),
+        y: Math.round(el.bounds.y + el.bounds.height / 2),
+      });
+    }
+  }
+
+  if (isSecurity) {
+    return {
+      kind: 'uac_or_security',
+      reason: `Security/UAC dialog detected ("${title || 'Windows Security'}"). Never auto-approve elevated prompts.`,
+      autoDismissSafe: false,
+      safeButtons: [],
+    };
+  }
+
+  const proc = (snapshot.activeWindow?.processName || '').toLowerCase();
+  const isBrowser = /chrome|msedge|edge|firefox|brave|opera/.test(proc);
+  const hasPopupHint = POPUP_CONTEXT_RE.test(combined);
+  const hasOkButton = safeButtons.some((b) => /^(ok|okay|got it|not now|no thanks|dismiss|skip|continue|close|restore)$/i.test(b.label));
+
+  if (isBrowser && hasPopupHint && safeButtons.length > 0) {
+    return {
+      kind: 'browser_popup',
+      reason: `Detected browser popup/prompt ("${title || 'Dialog'}") with safe button "${safeButtons[0].label}".`,
+      autoDismissSafe: true,
+      safeButtons: safeButtons.slice(0, 5),
+    };
+  }
+
+  if (hasOkButton && (hasPopupHint || (snapshot.elements?.length || 0) <= 24)) {
+    return {
+      kind: 'modal_dialog',
+      reason: `Detected modal dialog ("${title || 'Prompt'}") with safe button "${safeButtons[0].label}".`,
+      autoDismissSafe: true,
+      safeButtons: safeButtons.slice(0, 5),
+    };
+  }
+
+  return null;
+}
+
+async function tryAutoDismissSafeDialog(
+  ai: GoogleGenAI | null,
+  goal: string,
+  opId: string,
+): Promise<string | null> {
+  if (!isElectronBridgeConnected()) return null;
+  const snap = await ensureFreshObservation(ai, goal, true, true).catch(() => null);
+  const blocker = detectBlockingDialog(snap);
+  if (!blocker || !blocker.autoDismissSafe || blocker.safeButtons.length === 0) {
+    return null;
+  }
+  const btn = blocker.safeButtons[0];
+  orbStateController.handleEvent({
+    type: 'desktop:action-progress',
+    operationId: opId,
+    detail: `Adapting to popup: clicking "${btn.label}"`,
+  });
+  await serializedInputQueue.enqueue(`Dismiss safe dialog "${btn.label}"`, () =>
+    electronBridgeClient.mouseAction({ action: 'click', x: btn.x, y: btn.y }),
+  );
+  await new Promise((r) => setTimeout(r, 250));
+  return `Dismissed safe popup by clicking "${btn.label}" (${blocker.kind}).`;
+}
+
+export async function writeTextInApp(
+  ai: GoogleGenAI | null,
+  input: { appName: string; text: string; pressEnter?: boolean; clearFirst?: boolean },
+): Promise<{
+  ok: boolean;
+  appName: string;
+  windowTitle?: string;
+  charsWritten: number;
+  dialogRecovery?: string | null;
+  activeWindow?: string;
+  verificationScreenshotAvailable: boolean;
+  evidence: string;
+  error?: string;
+}> {
+  const appName = String(input.appName || '').trim();
+  const text = String(input.text || '');
+  if (!appName) return { ok: false, appName: '', charsWritten: 0, verificationScreenshotAvailable: false, evidence: '', error: 'appName is required.' };
+  if (!text) return { ok: false, appName, charsWritten: 0, verificationScreenshotAvailable: false, evidence: '', error: 'text is required.' };
+
+  if (desktopEmergencyStop.isStopped()) {
+    return { ok: false, appName, charsWritten: 0, verificationScreenshotAvailable: false, evidence: '', error: desktopEmergencyStop.getReason() || 'Emergency Stop is latched.' };
+  }
+
+  const safety = classifyDesktopActionSafety({ actionType: 'keyboard_type_text', text, windowTitle: appName });
+  if (safety.requiresApproval) {
+    return { ok: false, appName, charsWritten: 0, verificationScreenshotAvailable: false, evidence: '', error: `Approval required (${safety.category}): ${safety.reason}` };
+  }
+
+  const opId = makeId('write');
+  orbStateController.handleEvent({
+    type: 'desktop:action-started',
+    operationId: opId,
+    label: `Writing in ${appName}`,
+    detail: `Opening or focusing ${appName}`,
+  });
+
+  try {
+    const launch = await smartLaunchAnyInstalledApp(ai, appName, { verifyWithVision: false, startupTimeoutMs: 3000 });
+    if (!launch.ok) {
+      throw new Error(launch.error || `Failed to open "${appName}".`);
+    }
+
+    await new Promise((r) => setTimeout(r, 380));
+    const dialogRecovery = await tryAutoDismissSafeDialog(ai, `Write text inside ${appName}`, opId);
+
+    // Ensure focus is inside editable area (if Notepad/Word/editor opens without focus, click center of window)
+    if (isElectronBridgeConnected()) {
+      const fg = await electronBridgeClient.inspectForegroundWindow().catch(() => null);
+      const fc = await electronBridgeClient.inspectFocusedControl().catch(() => null);
+      const ct = (fc?.controlType || '').toLowerCase();
+      const editable = ct.includes('edit') || ct.includes('document') || ct.includes('text') || ct.includes('richtext');
+      if (!editable && fg && fg.bounds.width > 120 && fg.bounds.height > 120) {
+        const cx = Math.round(fg.bounds.x + fg.bounds.width * 0.5);
+        const cy = Math.round(fg.bounds.y + fg.bounds.height * 0.52);
+        await serializedInputQueue.enqueue(`Focus editable area in ${appName}`, () =>
+          electronBridgeClient.mouseAction({ action: 'click', x: cx, y: cy }),
+        );
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      if (input.clearFirst) {
+        await serializedInputQueue.enqueue(`Select all in ${appName}`, () =>
+          electronBridgeClient.keyboardAction({ action: 'hotkey', keys: ['ctrl', 'a'] }),
+        );
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      orbStateController.handleEvent({
+        type: 'desktop:action-progress',
+        operationId: opId,
+        detail: `Writing ${text.length} characters into ${launch.windowTitle || appName}`,
+      });
+      await serializedInputQueue.enqueue(`Write text in ${appName}`, () =>
+        electronBridgeClient.keyboardAction({
+          action: text.length > 60 || text.includes('\n') ? 'paste_text' : 'type_text',
+          text,
+          restoreClipboard: true,
+        }),
+      );
+      if (input.pressEnter) {
+        await serializedInputQueue.enqueue(`Press Enter in ${appName}`, () =>
+          electronBridgeClient.keyboardAction({ action: 'press_key', key: 'enter' }),
+        );
+      }
+    } else {
+      throw new Error('Writing into desktop applications requires the connected Windows Electron shell.');
+    }
+
+    await new Promise((r) => setTimeout(r, 250));
+    const verifySnap = await ensureFreshObservation(ai, `Verify text written in ${appName}`, true, true).catch(() => null);
+    const activeWin = verifySnap?.activeWindow?.title || launch.windowTitle || appName;
+    const evidence = `Opened "${launch.matchedAppName || appName}" (${launch.method}), wrote ${text.length} chars${dialogRecovery ? ` · ${dialogRecovery}` : ''}. Live view active on "${activeWin}".`;
+
+    orbStateController.handleEvent({ type: 'desktop:action-completed', operationId: opId, detail: evidence });
+    return {
+      ok: true,
+      appName,
+      windowTitle: launch.windowTitle,
+      charsWritten: text.length,
+      dialogRecovery,
+      activeWindow: activeWin,
+      verificationScreenshotAvailable: Boolean(verifySnap?.imageDataUrl),
+      evidence,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    orbStateController.handleEvent({ type: 'desktop:action-failed', operationId: opId, error: msg });
+    return { ok: false, appName, charsWritten: 0, verificationScreenshotAvailable: false, evidence: '', error: msg };
+  }
+}
+
+export async function searchInBrowser(
+  ai: GoogleGenAI | null,
+  input: { query: string; browserName?: string; engine?: 'google' | 'bing' },
+): Promise<{
+  ok: boolean;
+  browser: string;
+  query: string;
+  url: string;
+  dialogRecovery?: string | null;
+  activeWindow?: string;
+  verificationScreenshotAvailable: boolean;
+  evidence: string;
+  error?: string;
+}> {
+  const query = String(input.query || '').trim();
+  const browserName = String(input.browserName || 'Google Chrome').trim();
+  const engine = input.engine === 'bing' ? 'bing' : 'google';
+  const url =
+    engine === 'bing'
+      ? `https://www.bing.com/search?q=${encodeURIComponent(query)}`
+      : `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+
+  if (!query) {
+    return { ok: false, browser: browserName, query: '', url, verificationScreenshotAvailable: false, evidence: '', error: 'Search query is required.' };
+  }
+  if (desktopEmergencyStop.isStopped()) {
+    return { ok: false, browser: browserName, query, url, verificationScreenshotAvailable: false, evidence: '', error: desktopEmergencyStop.getReason() || 'Emergency Stop is latched.' };
+  }
+
+  const opId = makeId('bsearch');
+  orbStateController.handleEvent({
+    type: 'desktop:action-started',
+    operationId: opId,
+    label: `Searching ${engine} in ${browserName}`,
+    detail: `Opening ${browserName}`,
+  });
+
+  try {
+    if (!isElectronBridgeConnected()) {
+      throw new Error('Controlling Chrome/Edge visually requires the connected Windows Electron shell.');
+    }
+
+    const launch = await smartLaunchAnyInstalledApp(ai, browserName, { verifyWithVision: false, startupTimeoutMs: 3500 });
+    if (!launch.ok) {
+      throw new Error(launch.error || `Failed to open browser "${browserName}".`);
+    }
+
+    await new Promise((r) => setTimeout(r, 450));
+    const dialogRecovery = await tryAutoDismissSafeDialog(ai, `Handle startup popup in ${browserName}`, opId);
+
+    orbStateController.handleEvent({
+      type: 'desktop:action-progress',
+      operationId: opId,
+      detail: `Focusing address bar and searching "${query}"`,
+    });
+    await serializedInputQueue.enqueue('Focus browser address bar (Ctrl+L)', () =>
+      electronBridgeClient.keyboardAction({ action: 'hotkey', keys: ['ctrl', 'l'] }),
+    );
+    await new Promise((r) => setTimeout(r, 110));
+    await serializedInputQueue.enqueue(`Navigate to search "${query}"`, () =>
+      electronBridgeClient.keyboardAction({ action: 'type_and_enter', text: url }),
+    );
+    await new Promise((r) => setTimeout(r, 1100));
+
+    // Check once more for cookie/consent/popup banner and adapt safely
+    const postPopup = await tryAutoDismissSafeDialog(ai, `Check page popups after searching "${query}"`, opId);
+    const verifySnap = await ensureFreshObservation(ai, `Verify search results for "${query}"`, true, true).catch(() => null);
+    const activeWin = verifySnap?.activeWindow?.title || launch.windowTitle || browserName;
+    const recoveryNote = [dialogRecovery, postPopup].filter(Boolean).join(' · ') || null;
+    const evidence = `Opened "${launch.matchedAppName || browserName}" (${launch.method}), searched "${query}" on ${engine}${recoveryNote ? ` · ${recoveryNote}` : ''}. Live screen now on "${activeWin}".`;
+
+    orbStateController.handleEvent({ type: 'desktop:action-completed', operationId: opId, detail: evidence });
+    return {
+      ok: true,
+      browser: launch.matchedAppName || browserName,
+      query,
+      url,
+      dialogRecovery: recoveryNote,
+      activeWindow: activeWin,
+      verificationScreenshotAvailable: Boolean(verifySnap?.imageDataUrl),
+      evidence,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    orbStateController.handleEvent({ type: 'desktop:action-failed', operationId: opId, error: msg });
+    return { ok: false, browser: browserName, query, url, verificationScreenshotAvailable: false, evidence: '', error: msg };
+  }
 }

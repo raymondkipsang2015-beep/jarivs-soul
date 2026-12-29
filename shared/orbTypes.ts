@@ -194,6 +194,7 @@ export type OrbLifecycleEvent =
 export type OrbMenuCommand =
   | 'open-chat'
   | 'activate-voice'
+  | 'toggle-hands-free'
   | 'stop-operation'
   | 'view-task'
   | 'open-settings'

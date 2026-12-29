@@ -1666,13 +1666,13 @@ function verifyRegistryBundle(bundleDir) {
     if (!skillMd.includes("name:")) {
       return { ok: false, error: "SKILL.md missing required frontmatter name field." };
     }
-    const config = JSON.parse(fs2.readFileSync(path2.join(bundleDir, "skill.config.json"), "utf8"));
-    if (!config.name || !config.slug) {
+    const config2 = JSON.parse(fs2.readFileSync(path2.join(bundleDir, "skill.config.json"), "utf8"));
+    if (!config2.name || !config2.slug) {
       return { ok: false, error: "skill.config.json missing name or slug." };
     }
-    JSON.parse(config.parametersJson || "{}");
+    JSON.parse(config2.parametersJson || "{}");
     JSON.parse(fs2.readFileSync(path2.join(bundleDir, "tests.json"), "utf8"));
-    return { ok: true, skillName: config.name };
+    return { ok: true, skillName: config2.name };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : "Registry verification failed." };
   }
@@ -2971,6 +2971,18 @@ var electronBridgeClient = {
   async listApps() {
     return callElectronBridge("listApps");
   },
+  async discoverInstalledApps() {
+    return callElectronBridge("discoverInstalledApps");
+  },
+  async fastLaunchInstalledApp(appName, timeoutMs = 2200) {
+    return callElectronBridge("fastLaunchInstalledApp", { appName, timeoutMs });
+  },
+  async runPowerShell(command, timeoutMs = 1e4) {
+    return callElectronBridge("runPowerShell", { command, timeoutMs });
+  },
+  async getSystemStats() {
+    return callElectronBridge("getSystemStats");
+  },
   async queryUiaElements(maxElements = 75) {
     return callElectronBridge("queryUia", { maxElements });
   },
@@ -3563,6 +3575,151 @@ function wrapUntrustedScreenContext(rawScreenText) {
 function sanitizeTaskTextForPersistence(text) {
   if (!text) return "";
   return text.replace(/(AIza[0-9A-Za-z_-]{20,}|sk-[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|Bearer\s+[0-9A-Za-z._-]{16,})/gi, "[REDACTED_SECRET]").slice(0, 400);
+}
+var PS_DESTRUCTIVE_PATTERNS = [
+  /\bRemove-Item\b/i,
+  /\bClear-Content\b/i,
+  /\bClear-RecycleBin\b/i,
+  /\bFormat-Volume\b/i,
+  /\brm\s+/i,
+  /\bdel\s+/i,
+  /\berase\s+/i,
+  /\brmdir\b/i,
+  /\brd\s+/i
+];
+var PS_INSTALL_PATTERNS = [
+  /\bwinget\b/i,
+  /\bchoco\b/i,
+  /\bscoop\b/i,
+  /\bmsiexec\b/i,
+  /\bInstall-Module\b/i,
+  /\bInstall-Package\b/i,
+  /\bUninstall-(Module|Package|WindowsCapability)\b/i,
+  /\bnpm\s+install\s+-g\b/i,
+  /\bpip\s+install\b/i
+];
+var PS_ELEVATED_OR_SYSTEM_PATTERNS = [
+  /\breg\s+(add|delete|import|restore|load|unload)\b/i,
+  /\bregedit\b/i,
+  /\b(Set|New|Remove)-ItemProperty\b.*HK(LM|CU|CR|U):/i,
+  /\bnetsh\b/i,
+  /\bbcdedit\b/i,
+  /\bdiskpart\b/i,
+  /\bshutdown\b/i,
+  /\bRestart-Computer\b/i,
+  /\bStop-Computer\b/i,
+  /\bStop-Service\b/i,
+  /\bDisable-(WindowsOptionalFeature|NetAdapter|LocalUser|ScheduledTask)\b/i,
+  /\bSet-ExecutionPolicy\b/i,
+  /\bSet-NetFirewall/i,
+  /\bsc(\.exe)?\s+(stop|delete|config)\b/i,
+  /\bschtasks\b/i,
+  /\bvssadmin\b/i,
+  /-Verb\s+RunAs\b/i,
+  /\bInvoke-Command\b/i,
+  /\bEnter-PSSession\b/i
+];
+var PS_DOWNLOAD_EXEC_PATTERNS = [
+  /\biex\b/i,
+  /\bInvoke-Expression\b/i,
+  /\bDownloadString\b/i,
+  /\bDownloadFile\b/i,
+  /\bStart-BitsTransfer\b/i,
+  /\b(irm|iwr|Invoke-WebRequest|Invoke-RestMethod|curl|wget)\b.*\|\s*(iex|Invoke-Expression|powershell|pwsh|cmd|bash)/i,
+  /-(enc|encodedcommand)\b/i,
+  /\bFromBase64String\b/i,
+  /\[ScriptBlock\]::Create/i,
+  /\bcertutil\b/i,
+  /\bbitsadmin\b/i
+];
+var PS_SECRET_ACCESS_PATTERNS = [
+  /\.env\b/i,
+  /\$env:/i,
+  /\bGet-(ChildItem|Item)\s+env:/i,
+  /\bGet-Credential\b/i,
+  /\bConvertFrom-SecureString\b/i,
+  /\bcmdkey\b/i,
+  /\bmimikatz\b/i,
+  /\blsass\b/i,
+  /\b(password|apikey|api_key|secret_key|bearer|access_token)\b/i
+];
+var PS_FILE_WRITE_PATTERNS = [
+  /\b(Set-Content|Out-File|Add-Content|New-Item|Rename-Item|Move-Item)\b/i,
+  /\b(sc|ac)\s+/i,
+  /\s>>?\s*[^\s&|]+/
+];
+function classifyPowerShellCommandSafety(command) {
+  const cmd = String(command || "").trim();
+  if (!cmd) {
+    return {
+      riskLevel: "blocked",
+      category: "system_command",
+      reason: "PowerShell command cannot be empty.",
+      requiresApproval: true
+    };
+  }
+  if (cmd.length > 4e3) {
+    return {
+      riskLevel: "requires_approval",
+      category: "system_command",
+      reason: "Command exceeds 4000 characters and requires explicit approval.",
+      requiresApproval: true
+    };
+  }
+  if (PS_DOWNLOAD_EXEC_PATTERNS.some((p) => p.test(cmd))) {
+    return {
+      riskLevel: "requires_approval",
+      category: "security_settings",
+      reason: "Dynamic script execution, encoded commands, or download-and-execute patterns require explicit user approval.",
+      requiresApproval: true
+    };
+  }
+  if (PS_SECRET_ACCESS_PATTERNS.some((p) => p.test(cmd))) {
+    return {
+      riskLevel: "requires_approval",
+      category: "private_data",
+      reason: "Accessing environment variables, secrets, credentials, or .env files requires explicit approval.",
+      requiresApproval: true
+    };
+  }
+  if (PS_DESTRUCTIVE_PATTERNS.some((p) => p.test(cmd))) {
+    return {
+      riskLevel: "requires_approval",
+      category: "delete_files",
+      reason: "File, directory, or data deletion command requires explicit approval.",
+      requiresApproval: true
+    };
+  }
+  if (PS_INSTALL_PATTERNS.some((p) => p.test(cmd))) {
+    return {
+      riskLevel: "requires_approval",
+      category: "install_software",
+      reason: "Installing or uninstalling software packages requires explicit approval.",
+      requiresApproval: true
+    };
+  }
+  if (PS_ELEVATED_OR_SYSTEM_PATTERNS.some((p) => p.test(cmd))) {
+    return {
+      riskLevel: "requires_approval",
+      category: "system_command",
+      reason: "Elevated, registry, service, network, firewall, or power command requires explicit approval.",
+      requiresApproval: true
+    };
+  }
+  if (PS_FILE_WRITE_PATTERNS.some((p) => p.test(cmd))) {
+    return {
+      riskLevel: "requires_approval",
+      category: "system_command",
+      reason: "Creating, moving, renaming, or overwriting files via PowerShell requires explicit approval.",
+      requiresApproval: true
+    };
+  }
+  return {
+    riskLevel: "safe",
+    category: "read_only",
+    reason: "Non-destructive read-only or benign local PowerShell command.",
+    requiresApproval: false
+  };
 }
 
 // server/desktop/perceptionEngine.ts
@@ -5784,6 +5941,139 @@ async function runGuiAcceptanceBenchmarkSuite(ai2, options = {}) {
     ranAt: (/* @__PURE__ */ new Date()).toISOString()
   };
 }
+async function smartLaunchAnyInstalledApp(ai2, appName, options) {
+  const t0 = performance2.now();
+  const cleanName = String(appName || "").trim();
+  if (!cleanName) {
+    return {
+      ok: false,
+      appName: "",
+      method: "unavailable",
+      durationMs: 0,
+      evidence: "No application name provided.",
+      error: "appName is required."
+    };
+  }
+  if (desktopEmergencyStop.isStopped()) {
+    return {
+      ok: false,
+      appName: cleanName,
+      method: "unavailable",
+      durationMs: 0,
+      evidence: "Blocked by Emergency Stop.",
+      error: desktopEmergencyStop.getReason() || "Emergency Stop is latched."
+    };
+  }
+  if (!isWindowsNativeReady()) {
+    return {
+      ok: false,
+      appName: cleanName,
+      method: "unavailable",
+      durationMs: Math.round(performance2.now() - t0),
+      evidence: "Windows Electron bridge is not connected.",
+      error: "Universal installed app launching requires the JARVIS-SOUL Windows Electron desktop shell."
+    };
+  }
+  const lookup = appCatalogue.lookup(cleanName);
+  const resolvedName = lookup.resolvedSearchTerm || cleanName;
+  const hints = {
+    target: resolvedName,
+    processHints: lookup.exactMatch?.processHints || [resolvedName.toLowerCase()],
+    windowTitleHints: lookup.exactMatch?.windowTitleHints || [resolvedName.toLowerCase()]
+  };
+  const openWindows = await electronBridgeClient.listWindows().catch(() => []);
+  const existing = openWindows.find((w) => matchWindowAgainstHints(w, hints));
+  if (existing) {
+    await serializedInputQueue.enqueue(
+      `Focus existing ${existing.title}`,
+      () => electronBridgeClient.appControl({
+        action: "focus_window",
+        handle: existing.handle,
+        target: existing.title
+      })
+    );
+    await new Promise((r) => setTimeout(r, 90));
+    return {
+      ok: true,
+      appName: cleanName,
+      method: "focused_existing",
+      matchedAppName: existing.title,
+      windowTitle: existing.title,
+      processName: existing.processName,
+      handle: existing.handle,
+      durationMs: Math.round(performance2.now() - t0),
+      evidence: `Focused already-open window "${existing.title}" (${existing.processName}).`
+    };
+  }
+  try {
+    const fast = await electronBridgeClient.fastLaunchInstalledApp(
+      resolvedName,
+      options?.startupTimeoutMs ?? 2500
+    );
+    if (fast.launched) {
+      const win = fast.window || fast.foregroundWindow || null;
+      let visionVerification = null;
+      if (options?.verifyWithVision && (ai2 || hasAnyAiProviderConfigured()) && win) {
+        try {
+          const cap = await captureFastStartFrame({ scope: "full", format: "jpeg" });
+          visionVerification = await verifyAppLaunchWithVision(ai2, {
+            imageBase64: cap.base64,
+            mimeType: cap.mimeType,
+            requestedApp: cleanName,
+            resolvedSearchTerm: resolvedName,
+            windowTitle: win.title,
+            processName: win.processName
+          });
+        } catch {
+          visionVerification = null;
+        }
+      }
+      if (fast.windowMatched && win) {
+        return {
+          ok: true,
+          appName: cleanName,
+          method: "installed_app_index",
+          matchedAppName: fast.matchedApp?.name || win.title,
+          windowTitle: win.title,
+          processName: win.processName,
+          handle: win.handle,
+          durationMs: Math.round(performance2.now() - t0),
+          evidence: `Launched "${fast.matchedApp?.name || cleanName}" directly from installed app index (${fast.matchedApp?.source || "windows"}) in ${fast.durationMs}ms.`,
+          visionVerification
+        };
+      }
+    }
+  } catch {
+  }
+  const guiRes = await runAiGuiAppLaunch(ai2, cleanName, {
+    skipAiPlanner: true,
+    verifyWithVision: options?.verifyWithVision ?? true,
+    startupTimeoutMs: options?.startupTimeoutMs ?? 2500
+  });
+  if (guiRes.status === "succeeded" || guiRes.status === "focused_existing") {
+    return {
+      ok: true,
+      appName: cleanName,
+      method: "windows_search_gui",
+      matchedAppName: guiRes.matchedWindow?.title || cleanName,
+      windowTitle: guiRes.matchedWindow?.title,
+      processName: guiRes.matchedWindow?.processName,
+      handle: guiRes.matchedWindow?.handle,
+      durationMs: Math.round(performance2.now() - t0),
+      evidence: guiRes.evidence,
+      visionVerification: guiRes.visionVerification
+    };
+  }
+  return {
+    ok: false,
+    appName: cleanName,
+    method: "windows_search_gui",
+    durationMs: Math.round(performance2.now() - t0),
+    evidence: guiRes.evidence,
+    error: guiRes.error || `Could not locate or open "${cleanName}" on this PC.`,
+    visionVerification: guiRes.visionVerification
+  };
+}
 
 // server/desktop/desktopAgent.ts
 var MAX_AGENT_STEPS = 40;
@@ -6147,7 +6437,16 @@ async function executeDirectKeyboardAction(ai2, params, options) {
         throw new Error(focus.reason || "Window/control focus verification failed before typing.");
       }
       if (isElectronBridgeConnected()) {
-        await electronBridgeClient.keyboardAction(params);
+        const shouldFastPaste = params.action === "paste_text" || params.action === "type_text" && typeof params.text === "string" && (params.text.length > 120 || params.text.includes("\n"));
+        if (shouldFastPaste && typeof params.text === "string") {
+          await electronBridgeClient.keyboardAction({
+            ...params,
+            action: "paste_text",
+            restoreClipboard: params.restoreClipboard ?? true
+          });
+        } else {
+          await electronBridgeClient.keyboardAction(params);
+        }
       } else if (playwrightDriver.hasActivePage() || detectChromiumExecutable()) {
         if (params.action === "type_text" && params.text) {
           await playwrightDriver.typeText(params.text);
@@ -6485,6 +6784,9 @@ ${activeReading.unreadLinesBuffer.slice(0, 18).join("\n") || "(No new lines sinc
     (r, i) => `${i + 1}. [${r.browser.toUpperCase()} \xB7 ${r.tabTitle} \xB7 ${r.url}] points=${r.keyPoints.join("; ")}`
   ).join("\n") : "No research notes saved yet.";
   const focusedCtrl = snapshot?.focusedControl ? `FOCUSED CONTROL: type="${snapshot.focusedControl.controlType}" name="${snapshot.focusedControl.name}" hasKeyboardFocus=${snapshot.focusedControl.hasKeyboardFocus} enabled=${snapshot.focusedControl.isEnabled} process="${snapshot.focusedControl.processName}"` : "FOCUSED CONTROL: Unknown";
+  const blockingDialog = detectBlockingDialog(snapshot);
+  const blockerSummary = blockingDialog ? `BLOCKING DIALOG/POPUP DETECTED (${blockingDialog.kind}, autoDismissSafe=${blockingDialog.autoDismissSafe}): ${blockingDialog.reason}
+Safe buttons available: ${blockingDialog.safeButtons.map((b) => `"${b.label}" @ (${b.x},${b.y})`).join(", ") || "None"}` : "";
   const parts = [];
   if (snapshot?.imageDataUrl && snapshot.imageDataUrl.includes(",")) {
     const [hdr, b64] = snapshot.imageDataUrl.split(",");
@@ -6498,6 +6800,7 @@ ${activeReading.unreadLinesBuffer.slice(0, 18).join("\n") || "(No new lines sinc
       `RUNTIME CAPABILITIES: electronConnected=${caps.electronConnected}, windowsNative=${caps.windowsNativeAvailable}, playwrightAvailable=${caps.playwrightAvailable}, browserVision=${caps.browserVisionAvailable}`,
       `ACTIVE WINDOW: ${snapshot?.activeWindow ? `"${snapshot.activeWindow.title}" (${snapshot.activeWindow.processName})` : "None"}`,
       focusedCtrl,
+      blockerSummary,
       `VISIBLE WINDOWS:
 ${windowList}`,
       `OPEN BROWSERS & TABS:
@@ -6678,10 +6981,14 @@ function startAutonomousDesktopTask(ai2, goal, options) {
 }
 var ACTIONS_NEEDING_VISION = /* @__PURE__ */ new Set([
   "launch_app",
+  "focus_window",
   "browser_navigate",
   "browser_search_bing",
   "browser_switch_tab",
   "browser_open_link_new_tab",
+  "mouse_click",
+  "type_text",
+  "hotkey",
   "scroll_page",
   "mouse_scroll",
   "observe"
@@ -7158,6 +7465,653 @@ function listDesktopTasks() {
 function getDesktopTask(taskId) {
   return desktopTasksStore.get(taskId) || null;
 }
+var UAC_OR_SECURITY_TITLE_RE = /user account control|smartscreen|windows security|security warning|do you want to allow|run as administrator/i;
+var POPUP_CONTEXT_RE = /restore pages|didn't shut down correctly|sign in to sync|make .* default|notifications|cookies|accept all|welcome|what's new|update available|try again|dialog|prompt|confirm|continue|notice|reminder/i;
+var SAFE_BUTTON_LABEL_RE = /^(ok|okay|got it|continue|skip|not now|no thanks|dismiss|close|later|maybe later|cancel|try again|restore|accept|i understand|done)$/i;
+var DANGEROUS_BUTTON_LABEL_RE = /delete|remove|uninstall|erase|format|reset|wipe|destroy|buy|pay|checkout|purchase|order|send|post|publish|allow|yes,?\s*allow|grant|authorize|submit/i;
+function detectBlockingDialog(snapshot) {
+  if (!snapshot) return null;
+  const title = snapshot.activeWindow?.title || "";
+  const ocr = snapshot.ocrTextSummary || "";
+  const combined = `${title}
+${ocr}`;
+  const isSecurity = UAC_OR_SECURITY_TITLE_RE.test(combined);
+  const safeButtons = [];
+  for (const el of snapshot.elements || []) {
+    const t = (el.type || "").toLowerCase();
+    if (t !== "button" && t !== "menuitem" && t !== "link" && t !== "text") continue;
+    const label = (el.label || "").trim();
+    if (!label || label.length > 32) continue;
+    if (DANGEROUS_BUTTON_LABEL_RE.test(label)) continue;
+    if (SAFE_BUTTON_LABEL_RE.test(label)) {
+      safeButtons.push({
+        elementId: el.id,
+        label,
+        x: Math.round(el.bounds.x + el.bounds.width / 2),
+        y: Math.round(el.bounds.y + el.bounds.height / 2)
+      });
+    }
+  }
+  if (isSecurity) {
+    return {
+      kind: "uac_or_security",
+      reason: `Security/UAC dialog detected ("${title || "Windows Security"}"). Never auto-approve elevated prompts.`,
+      autoDismissSafe: false,
+      safeButtons: []
+    };
+  }
+  const proc = (snapshot.activeWindow?.processName || "").toLowerCase();
+  const isBrowser = /chrome|msedge|edge|firefox|brave|opera/.test(proc);
+  const hasPopupHint = POPUP_CONTEXT_RE.test(combined);
+  const hasOkButton = safeButtons.some((b) => /^(ok|okay|got it|not now|no thanks|dismiss|skip|continue|close|restore)$/i.test(b.label));
+  if (isBrowser && hasPopupHint && safeButtons.length > 0) {
+    return {
+      kind: "browser_popup",
+      reason: `Detected browser popup/prompt ("${title || "Dialog"}") with safe button "${safeButtons[0].label}".`,
+      autoDismissSafe: true,
+      safeButtons: safeButtons.slice(0, 5)
+    };
+  }
+  if (hasOkButton && (hasPopupHint || (snapshot.elements?.length || 0) <= 24)) {
+    return {
+      kind: "modal_dialog",
+      reason: `Detected modal dialog ("${title || "Prompt"}") with safe button "${safeButtons[0].label}".`,
+      autoDismissSafe: true,
+      safeButtons: safeButtons.slice(0, 5)
+    };
+  }
+  return null;
+}
+async function tryAutoDismissSafeDialog(ai2, goal, opId) {
+  if (!isElectronBridgeConnected()) return null;
+  const snap = await ensureFreshObservation(ai2, goal, true, true).catch(() => null);
+  const blocker = detectBlockingDialog(snap);
+  if (!blocker || !blocker.autoDismissSafe || blocker.safeButtons.length === 0) {
+    return null;
+  }
+  const btn = blocker.safeButtons[0];
+  orbStateController.handleEvent({
+    type: "desktop:action-progress",
+    operationId: opId,
+    detail: `Adapting to popup: clicking "${btn.label}"`
+  });
+  await serializedInputQueue.enqueue(
+    `Dismiss safe dialog "${btn.label}"`,
+    () => electronBridgeClient.mouseAction({ action: "click", x: btn.x, y: btn.y })
+  );
+  await new Promise((r) => setTimeout(r, 250));
+  return `Dismissed safe popup by clicking "${btn.label}" (${blocker.kind}).`;
+}
+async function writeTextInApp(ai2, input) {
+  const appName = String(input.appName || "").trim();
+  const text = String(input.text || "");
+  if (!appName) return { ok: false, appName: "", charsWritten: 0, verificationScreenshotAvailable: false, evidence: "", error: "appName is required." };
+  if (!text) return { ok: false, appName, charsWritten: 0, verificationScreenshotAvailable: false, evidence: "", error: "text is required." };
+  if (desktopEmergencyStop.isStopped()) {
+    return { ok: false, appName, charsWritten: 0, verificationScreenshotAvailable: false, evidence: "", error: desktopEmergencyStop.getReason() || "Emergency Stop is latched." };
+  }
+  const safety = classifyDesktopActionSafety({ actionType: "keyboard_type_text", text, windowTitle: appName });
+  if (safety.requiresApproval) {
+    return { ok: false, appName, charsWritten: 0, verificationScreenshotAvailable: false, evidence: "", error: `Approval required (${safety.category}): ${safety.reason}` };
+  }
+  const opId = makeId("write");
+  orbStateController.handleEvent({
+    type: "desktop:action-started",
+    operationId: opId,
+    label: `Writing in ${appName}`,
+    detail: `Opening or focusing ${appName}`
+  });
+  try {
+    const launch = await smartLaunchAnyInstalledApp(ai2, appName, { verifyWithVision: false, startupTimeoutMs: 3e3 });
+    if (!launch.ok) {
+      throw new Error(launch.error || `Failed to open "${appName}".`);
+    }
+    await new Promise((r) => setTimeout(r, 380));
+    const dialogRecovery = await tryAutoDismissSafeDialog(ai2, `Write text inside ${appName}`, opId);
+    if (isElectronBridgeConnected()) {
+      const fg = await electronBridgeClient.inspectForegroundWindow().catch(() => null);
+      const fc = await electronBridgeClient.inspectFocusedControl().catch(() => null);
+      const ct = (fc?.controlType || "").toLowerCase();
+      const editable = ct.includes("edit") || ct.includes("document") || ct.includes("text") || ct.includes("richtext");
+      if (!editable && fg && fg.bounds.width > 120 && fg.bounds.height > 120) {
+        const cx = Math.round(fg.bounds.x + fg.bounds.width * 0.5);
+        const cy = Math.round(fg.bounds.y + fg.bounds.height * 0.52);
+        await serializedInputQueue.enqueue(
+          `Focus editable area in ${appName}`,
+          () => electronBridgeClient.mouseAction({ action: "click", x: cx, y: cy })
+        );
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      if (input.clearFirst) {
+        await serializedInputQueue.enqueue(
+          `Select all in ${appName}`,
+          () => electronBridgeClient.keyboardAction({ action: "hotkey", keys: ["ctrl", "a"] })
+        );
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      orbStateController.handleEvent({
+        type: "desktop:action-progress",
+        operationId: opId,
+        detail: `Writing ${text.length} characters into ${launch.windowTitle || appName}`
+      });
+      await serializedInputQueue.enqueue(
+        `Write text in ${appName}`,
+        () => electronBridgeClient.keyboardAction({
+          action: text.length > 60 || text.includes("\n") ? "paste_text" : "type_text",
+          text,
+          restoreClipboard: true
+        })
+      );
+      if (input.pressEnter) {
+        await serializedInputQueue.enqueue(
+          `Press Enter in ${appName}`,
+          () => electronBridgeClient.keyboardAction({ action: "press_key", key: "enter" })
+        );
+      }
+    } else {
+      throw new Error("Writing into desktop applications requires the connected Windows Electron shell.");
+    }
+    await new Promise((r) => setTimeout(r, 250));
+    const verifySnap = await ensureFreshObservation(ai2, `Verify text written in ${appName}`, true, true).catch(() => null);
+    const activeWin = verifySnap?.activeWindow?.title || launch.windowTitle || appName;
+    const evidence = `Opened "${launch.matchedAppName || appName}" (${launch.method}), wrote ${text.length} chars${dialogRecovery ? ` \xB7 ${dialogRecovery}` : ""}. Live view active on "${activeWin}".`;
+    orbStateController.handleEvent({ type: "desktop:action-completed", operationId: opId, detail: evidence });
+    return {
+      ok: true,
+      appName,
+      windowTitle: launch.windowTitle,
+      charsWritten: text.length,
+      dialogRecovery,
+      activeWindow: activeWin,
+      verificationScreenshotAvailable: Boolean(verifySnap?.imageDataUrl),
+      evidence
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    orbStateController.handleEvent({ type: "desktop:action-failed", operationId: opId, error: msg });
+    return { ok: false, appName, charsWritten: 0, verificationScreenshotAvailable: false, evidence: "", error: msg };
+  }
+}
+async function searchInBrowser(ai2, input) {
+  const query = String(input.query || "").trim();
+  const browserName = String(input.browserName || "Google Chrome").trim();
+  const engine = input.engine === "bing" ? "bing" : "google";
+  const url = engine === "bing" ? `https://www.bing.com/search?q=${encodeURIComponent(query)}` : `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+  if (!query) {
+    return { ok: false, browser: browserName, query: "", url, verificationScreenshotAvailable: false, evidence: "", error: "Search query is required." };
+  }
+  if (desktopEmergencyStop.isStopped()) {
+    return { ok: false, browser: browserName, query, url, verificationScreenshotAvailable: false, evidence: "", error: desktopEmergencyStop.getReason() || "Emergency Stop is latched." };
+  }
+  const opId = makeId("bsearch");
+  orbStateController.handleEvent({
+    type: "desktop:action-started",
+    operationId: opId,
+    label: `Searching ${engine} in ${browserName}`,
+    detail: `Opening ${browserName}`
+  });
+  try {
+    if (!isElectronBridgeConnected()) {
+      throw new Error("Controlling Chrome/Edge visually requires the connected Windows Electron shell.");
+    }
+    const launch = await smartLaunchAnyInstalledApp(ai2, browserName, { verifyWithVision: false, startupTimeoutMs: 3500 });
+    if (!launch.ok) {
+      throw new Error(launch.error || `Failed to open browser "${browserName}".`);
+    }
+    await new Promise((r) => setTimeout(r, 450));
+    const dialogRecovery = await tryAutoDismissSafeDialog(ai2, `Handle startup popup in ${browserName}`, opId);
+    orbStateController.handleEvent({
+      type: "desktop:action-progress",
+      operationId: opId,
+      detail: `Focusing address bar and searching "${query}"`
+    });
+    await serializedInputQueue.enqueue(
+      "Focus browser address bar (Ctrl+L)",
+      () => electronBridgeClient.keyboardAction({ action: "hotkey", keys: ["ctrl", "l"] })
+    );
+    await new Promise((r) => setTimeout(r, 110));
+    await serializedInputQueue.enqueue(
+      `Navigate to search "${query}"`,
+      () => electronBridgeClient.keyboardAction({ action: "type_and_enter", text: url })
+    );
+    await new Promise((r) => setTimeout(r, 1100));
+    const postPopup = await tryAutoDismissSafeDialog(ai2, `Check page popups after searching "${query}"`, opId);
+    const verifySnap = await ensureFreshObservation(ai2, `Verify search results for "${query}"`, true, true).catch(() => null);
+    const activeWin = verifySnap?.activeWindow?.title || launch.windowTitle || browserName;
+    const recoveryNote = [dialogRecovery, postPopup].filter(Boolean).join(" \xB7 ") || null;
+    const evidence = `Opened "${launch.matchedAppName || browserName}" (${launch.method}), searched "${query}" on ${engine}${recoveryNote ? ` \xB7 ${recoveryNote}` : ""}. Live screen now on "${activeWin}".`;
+    orbStateController.handleEvent({ type: "desktop:action-completed", operationId: opId, detail: evidence });
+    return {
+      ok: true,
+      browser: launch.matchedAppName || browserName,
+      query,
+      url,
+      dialogRecovery: recoveryNote,
+      activeWindow: activeWin,
+      verificationScreenshotAvailable: Boolean(verifySnap?.imageDataUrl),
+      evidence
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    orbStateController.handleEvent({ type: "desktop:action-failed", operationId: opId, error: msg });
+    return { ok: false, browser: browserName, query, url, verificationScreenshotAvailable: false, evidence: "", error: msg };
+  }
+}
+
+// server/proactiveMonitor.ts
+import os from "node:os";
+var prevCpuTimes = null;
+var lastTelemetry = null;
+var lastBriefing = null;
+var recentAlerts = [];
+var alertCooldowns = /* @__PURE__ */ new Map();
+var listeners = /* @__PURE__ */ new Set();
+var monitorTimer = null;
+var lastDailyBriefingDate = "";
+var DEFAULT_CONFIG = {
+  alertsEnabled: true,
+  lowBatteryPct: 20,
+  highRamPct: 90,
+  highCpuPct: 90,
+  dailyBriefingEnabled: true,
+  dailyBriefingTime: "08:00"
+};
+var config = { ...DEFAULT_CONFIG };
+var routines = [
+  {
+    id: "rt_morning_briefing",
+    label: "Morning System Briefing",
+    timeHHMM: "08:00",
+    prompt: "Summarize PC health, battery/storage, active windows, and top focus priorities for the day.",
+    enabled: true
+  }
+];
+var ALERT_COOLDOWN_MS = 10 * 60 * 1e3;
+var MAX_ALERTS_HISTORY = 25;
+function sampleCpuUsagePct() {
+  const cpus = os.cpus();
+  if (!cpus || cpus.length === 0) return 0;
+  let idle = 0;
+  let total = 0;
+  for (const cpu of cpus) {
+    idle += cpu.times.idle;
+    total += cpu.times.user + cpu.times.nice + cpu.times.sys + cpu.times.idle + cpu.times.irq;
+  }
+  if (!prevCpuTimes) {
+    prevCpuTimes = { idle, total };
+    const load1 = os.loadavg()[0] || 0;
+    const est = cpus.length > 0 ? load1 / cpus.length * 100 : 0;
+    return Math.max(0, Math.min(100, Math.round(est)));
+  }
+  const deltaIdle = Math.max(0, idle - prevCpuTimes.idle);
+  const deltaTotal = Math.max(0, total - prevCpuTimes.total);
+  prevCpuTimes = { idle, total };
+  if (deltaTotal === 0) return lastTelemetry?.cpuUsagePct ?? 0;
+  return Math.max(0, Math.min(100, Math.round((1 - deltaIdle / deltaTotal) * 100)));
+}
+function round1(val) {
+  return Math.round(val * 10) / 10;
+}
+async function collectPcTelemetry() {
+  const totalBytes = os.totalmem();
+  const freeBytes = os.freemem();
+  const usedBytes = Math.max(0, totalBytes - freeBytes);
+  const memTotalGb = round1(totalBytes / 1024 ** 3);
+  const memFreeGb = round1(freeBytes / 1024 ** 3);
+  const memUsedGb = round1(usedBytes / 1024 ** 3);
+  const memUsagePct = totalBytes > 0 ? Math.round(usedBytes / totalBytes * 100) : 0;
+  let desktopStatus = null;
+  try {
+    desktopStatus = getDesktopRuntimeStatus();
+  } catch {
+    desktopStatus = null;
+  }
+  let winStats = null;
+  if (isElectronBridgeConnected() && desktopStatus?.capabilities.windowsNativeAvailable) {
+    try {
+      winStats = await electronBridgeClient.getSystemStats();
+    } catch {
+      winStats = null;
+    }
+  }
+  const snap = {
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    hostname: os.hostname(),
+    platform: os.platform(),
+    release: os.release(),
+    arch: os.arch(),
+    uptimeSeconds: Math.round(os.uptime()),
+    cpuCores: os.cpus().length || 1,
+    cpuUsagePct: sampleCpuUsagePct(),
+    memoryTotalGb: memTotalGb,
+    memoryUsedGb: memUsedGb,
+    memoryFreeGb: memFreeGb,
+    memoryUsagePct: memUsagePct,
+    batteryPercent: typeof winStats?.batteryPercent === "number" && Number.isFinite(winStats.batteryPercent) ? Math.max(0, Math.min(100, Math.round(winStats.batteryPercent))) : null,
+    batteryCharging: typeof winStats?.batteryCharging === "boolean" ? winStats.batteryCharging : null,
+    diskFreeGb: typeof winStats?.diskFreeGb === "number" && Number.isFinite(winStats.diskFreeGb) ? round1(winStats.diskFreeGb) : null,
+    diskTotalGb: typeof winStats?.diskTotalGb === "number" && Number.isFinite(winStats.diskTotalGb) ? round1(winStats.diskTotalGb) : null,
+    diskUsedPct: typeof winStats?.diskUsedPct === "number" && Number.isFinite(winStats.diskUsedPct) ? Math.round(winStats.diskUsedPct) : null,
+    activeWindowTitle: desktopStatus?.activeTask?.activeWindowTitle || desktopStatus?.latestSnapshotMeta?.activeWindow?.title || null,
+    openWindowsCount: desktopStatus?.latestSnapshotMeta?.windowsCount ?? 0,
+    desktopTaskStatus: desktopStatus?.activeTask?.status || null,
+    desktopTaskGoal: desktopStatus?.activeTask?.goal || null,
+    electronConnected: Boolean(desktopStatus?.capabilities.electronConnected),
+    windowsNativeAvailable: Boolean(desktopStatus?.capabilities.windowsNativeAvailable)
+  };
+  lastTelemetry = snap;
+  return snap;
+}
+function evaluateTelemetryAlerts(telemetry, cfg) {
+  if (!cfg.alertsEnabled) return [];
+  const alerts = [];
+  const nowIso = telemetry.timestamp || (/* @__PURE__ */ new Date()).toISOString();
+  if (telemetry.batteryPercent !== null && telemetry.batteryCharging === false && telemetry.batteryPercent <= cfg.lowBatteryPct) {
+    alerts.push({
+      id: `al_bat_${Date.now()}`,
+      key: "low_battery",
+      severity: telemetry.batteryPercent <= 10 ? "critical" : "warning",
+      title: "Low Battery",
+      message: `Battery is down to ${telemetry.batteryPercent}% and not charging. Consider plugging in power.`,
+      timestamp: nowIso
+    });
+  }
+  if (telemetry.memoryUsagePct >= cfg.highRamPct) {
+    alerts.push({
+      id: `al_ram_${Date.now()}`,
+      key: "high_ram",
+      severity: telemetry.memoryUsagePct >= 95 ? "critical" : "warning",
+      title: "High Memory Usage",
+      message: `Memory usage reached ${telemetry.memoryUsagePct}% (${telemetry.memoryUsedGb} of ${telemetry.memoryTotalGb} GB used).`,
+      timestamp: nowIso
+    });
+  }
+  if (telemetry.cpuUsagePct >= cfg.highCpuPct) {
+    alerts.push({
+      id: `al_cpu_${Date.now()}`,
+      key: "high_cpu",
+      severity: "warning",
+      title: "High CPU Load",
+      message: `CPU load is at ${telemetry.cpuUsagePct}% across ${telemetry.cpuCores} cores.`,
+      timestamp: nowIso
+    });
+  }
+  if (telemetry.diskUsedPct !== null && telemetry.diskUsedPct >= 92) {
+    alerts.push({
+      id: `al_disk_${Date.now()}`,
+      key: "low_disk",
+      severity: telemetry.diskUsedPct >= 97 ? "critical" : "warning",
+      title: "Low Disk Space",
+      message: `System drive is ${telemetry.diskUsedPct}% full (${telemetry.diskFreeGb ?? "?"} GB remaining).`,
+      timestamp: nowIso
+    });
+  }
+  return alerts;
+}
+function formatUptime(seconds) {
+  const s = Math.max(0, Math.floor(seconds));
+  const days = Math.floor(s / 86400);
+  const hours = Math.floor(s % 86400 / 3600);
+  const mins = Math.floor(s % 3600 / 60);
+  if (days > 0) return `${days}d ${hours}h ${mins}m`;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  return `${mins}m`;
+}
+function buildFactualBriefing(telemetry, extraContext, routineLabel) {
+  const hour = (/* @__PURE__ */ new Date()).getHours();
+  const greeting = hour < 12 ? "Good morning." : hour < 18 ? "Good afternoon." : "Good evening.";
+  const parts = [
+    routineLabel ? `${greeting} ${routineLabel}.` : `${greeting} Here is your live system briefing.`,
+    `CPU is at ${telemetry.cpuUsagePct}% across ${telemetry.cpuCores} cores, and memory is at ${telemetry.memoryUsagePct}% (${telemetry.memoryUsedGb} of ${telemetry.memoryTotalGb} GB used).`,
+    `Uptime is ${formatUptime(telemetry.uptimeSeconds)} on ${telemetry.hostname} (${telemetry.platform}).`
+  ];
+  if (telemetry.batteryPercent !== null) {
+    parts.push(
+      `Battery is at ${telemetry.batteryPercent}%${telemetry.batteryCharging ? " and charging" : " on battery power"}.`
+    );
+  }
+  if (telemetry.diskFreeGb !== null && telemetry.diskTotalGb !== null) {
+    parts.push(
+      `System drive has ${telemetry.diskFreeGb} GB free out of ${telemetry.diskTotalGb} GB.`
+    );
+  }
+  if (telemetry.activeWindowTitle) {
+    parts.push(`Focused window is ${telemetry.activeWindowTitle}.`);
+  }
+  if (telemetry.desktopTaskGoal && telemetry.desktopTaskStatus) {
+    parts.push(`Active desktop task is ${telemetry.desktopTaskStatus}: ${telemetry.desktopTaskGoal}.`);
+  }
+  if (telemetry.electronConnected && telemetry.windowsNativeAvailable) {
+    parts.push("Windows desktop control bridge is online and ready.");
+  } else {
+    parts.push("Running in server preview mode; connect the Windows desktop shell for live OS control.");
+  }
+  if (extraContext && extraContext.trim()) {
+    parts.push(`Note: ${extraContext.trim()}`);
+  }
+  return parts.join(" ");
+}
+async function generateProactiveBriefing(ai2, options) {
+  const telemetry = await collectPcTelemetry();
+  const factual = buildFactualBriefing(telemetry, options?.extraContext, options?.routineLabel);
+  let text = factual;
+  let generatedBy = "factual_fallback";
+  if (ai2 || hasAnyAiProviderConfigured()) {
+    try {
+      const prompt = [
+        "You are JARVIS giving a concise, crisp, natural spoken system briefing (3-4 short sentences max, no markdown, no bullets, no emojis).",
+        "Only state verified numbers from the telemetry JSON below.",
+        options?.routineLabel ? `Routine trigger: ${options.routineLabel}` : "",
+        options?.extraContext ? `Focus instruction: ${options.extraContext}` : "",
+        `Telemetry: ${JSON.stringify(telemetry)}`
+      ].filter(Boolean).join("\n");
+      const resp = await generateUnifiedContent(ai2, {
+        model: "gemini-3.1-flash-lite",
+        contents: prompt,
+        timeoutMs: 8e3
+      });
+      const candidate = (resp.text || "").trim().replace(/[*#`_]/g, "");
+      if (candidate.length >= 20) {
+        text = candidate;
+        generatedBy = "ai";
+      }
+    } catch {
+    }
+  }
+  const timestamp = (/* @__PURE__ */ new Date()).toISOString();
+  lastBriefing = {
+    text,
+    generatedBy,
+    timestamp,
+    routineLabel: options?.routineLabel
+  };
+  emitProactiveEvent({
+    type: "briefing",
+    timestamp,
+    telemetry,
+    briefing: { text, generatedBy, routineLabel: options?.routineLabel }
+  });
+  return { text, generatedBy, telemetry, timestamp, routineLabel: options?.routineLabel };
+}
+function emitProactiveEvent(event) {
+  for (const listener of listeners) {
+    try {
+      listener(event);
+    } catch {
+    }
+  }
+}
+function subscribeProactiveEvents(listener) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+function isValidHHMM(value) {
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+}
+function getProactiveConfig() {
+  return { ...config };
+}
+function updateProactiveConfig(patch) {
+  const next = { ...config };
+  if (typeof patch.alertsEnabled === "boolean") next.alertsEnabled = patch.alertsEnabled;
+  if (typeof patch.lowBatteryPct === "number" && Number.isFinite(patch.lowBatteryPct)) {
+    next.lowBatteryPct = Math.max(5, Math.min(50, Math.round(patch.lowBatteryPct)));
+  }
+  if (typeof patch.highRamPct === "number" && Number.isFinite(patch.highRamPct)) {
+    next.highRamPct = Math.max(50, Math.min(99, Math.round(patch.highRamPct)));
+  }
+  if (typeof patch.highCpuPct === "number" && Number.isFinite(patch.highCpuPct)) {
+    next.highCpuPct = Math.max(50, Math.min(99, Math.round(patch.highCpuPct)));
+  }
+  if (typeof patch.dailyBriefingEnabled === "boolean") {
+    next.dailyBriefingEnabled = patch.dailyBriefingEnabled;
+  }
+  if (typeof patch.dailyBriefingTime === "string" && isValidHHMM(patch.dailyBriefingTime.trim())) {
+    next.dailyBriefingTime = patch.dailyBriefingTime.trim();
+  }
+  config = next;
+  emitProactiveEvent({
+    type: "config",
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    config: { ...config }
+  });
+  return { ...config };
+}
+function listProactiveRoutines() {
+  return routines.map((r) => ({ ...r }));
+}
+function addOrUpdateRoutine(input) {
+  const cleanLabel = String(input.label || "").trim().slice(0, 80);
+  const cleanTime = String(input.timeHHMM || "").trim();
+  if (!cleanLabel) throw new Error("Routine label is required.");
+  if (!isValidHHMM(cleanTime)) throw new Error("Routine time must use 24-hour HH:MM format (e.g. 08:30).");
+  const existing = input.id ? routines.find((r) => r.id === input.id) : void 0;
+  if (existing) {
+    existing.label = cleanLabel;
+    existing.timeHHMM = cleanTime;
+    existing.prompt = String(input.prompt || existing.prompt || "").trim().slice(0, 240);
+    if (typeof input.enabled === "boolean") existing.enabled = input.enabled;
+    emitProactiveEvent({
+      type: "routine",
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      routines: listProactiveRoutines()
+    });
+    return { ...existing };
+  }
+  const created = {
+    id: `rt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    label: cleanLabel,
+    timeHHMM: cleanTime,
+    prompt: String(input.prompt || "").trim().slice(0, 240) || `Deliver a brief status update for "${cleanLabel}".`,
+    enabled: input.enabled ?? true
+  };
+  routines.push(created);
+  emitProactiveEvent({
+    type: "routine",
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    routines: listProactiveRoutines()
+  });
+  return { ...created };
+}
+function removeProactiveRoutine(id) {
+  const idx = routines.findIndex((r) => r.id === id);
+  if (idx === -1) return false;
+  routines.splice(idx, 1);
+  emitProactiveEvent({
+    type: "routine",
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    routines: listProactiveRoutines()
+  });
+  return true;
+}
+function getProactiveStatusSnapshot(telemetry) {
+  return {
+    telemetry: telemetry || lastTelemetry || {
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      hostname: os.hostname(),
+      platform: os.platform(),
+      release: os.release(),
+      arch: os.arch(),
+      uptimeSeconds: Math.round(os.uptime()),
+      cpuCores: os.cpus().length || 1,
+      cpuUsagePct: 0,
+      memoryTotalGb: round1(os.totalmem() / 1024 ** 3),
+      memoryUsedGb: round1((os.totalmem() - os.freemem()) / 1024 ** 3),
+      memoryFreeGb: round1(os.freemem() / 1024 ** 3),
+      memoryUsagePct: Math.round((os.totalmem() - os.freemem()) / os.totalmem() * 100),
+      batteryPercent: null,
+      batteryCharging: null,
+      diskFreeGb: null,
+      diskTotalGb: null,
+      diskUsedPct: null,
+      activeWindowTitle: null,
+      openWindowsCount: 0,
+      desktopTaskStatus: null,
+      desktopTaskGoal: null,
+      electronConnected: isElectronBridgeConnected(),
+      windowsNativeAvailable: false
+    },
+    config: getProactiveConfig(),
+    routines: listProactiveRoutines(),
+    recentAlerts: recentAlerts.slice(0, MAX_ALERTS_HISTORY),
+    lastBriefing
+  };
+}
+function getLocalDateAndHHMM(date = /* @__PURE__ */ new Date()) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  return { dateKey: `${y}-${m}-${d}`, hhmm: `${hh}:${mm}` };
+}
+async function runProactiveTick(ai2) {
+  const telemetry = await collectPcTelemetry();
+  emitProactiveEvent({ type: "telemetry", timestamp: telemetry.timestamp, telemetry });
+  const nowMs = Date.now();
+  const candidateAlerts = evaluateTelemetryAlerts(telemetry, config);
+  for (const alert of candidateAlerts) {
+    const lastFired = alertCooldowns.get(alert.key) || 0;
+    if (nowMs - lastFired < ALERT_COOLDOWN_MS) continue;
+    alertCooldowns.set(alert.key, nowMs);
+    recentAlerts.unshift(alert);
+    if (recentAlerts.length > MAX_ALERTS_HISTORY) {
+      recentAlerts.length = MAX_ALERTS_HISTORY;
+    }
+    emitProactiveEvent({ type: "alert", timestamp: alert.timestamp, telemetry, alert });
+  }
+  const { dateKey, hhmm } = getLocalDateAndHHMM();
+  if (config.dailyBriefingEnabled && config.dailyBriefingTime === hhmm && lastDailyBriefingDate !== dateKey) {
+    lastDailyBriefingDate = dateKey;
+    await generateProactiveBriefing(ai2, { routineLabel: "Scheduled Daily Briefing" });
+  }
+  for (const routine of routines) {
+    if (routine.enabled && routine.timeHHMM === hhmm && routine.lastFiredDate !== dateKey) {
+      routine.lastFiredDate = dateKey;
+      await generateProactiveBriefing(ai2, {
+        extraContext: routine.prompt,
+        routineLabel: routine.label
+      });
+    }
+  }
+}
+function startProactiveMonitor(getAi, intervalMs = 3e4) {
+  if (monitorTimer) return;
+  sampleCpuUsagePct();
+  void collectPcTelemetry().catch(() => void 0);
+  monitorTimer = setInterval(() => {
+    void runProactiveTick(getAi()).catch(() => void 0);
+  }, Math.max(5e3, intervalMs));
+  if (typeof monitorTimer.unref === "function") {
+    monitorTimer.unref();
+  }
+}
+function stopProactiveMonitor() {
+  if (monitorTimer) {
+    clearInterval(monitorTimer);
+    monitorTimer = null;
+  }
+}
 
 // server/httpHardening.ts
 function securityHeadersMiddleware(_req, res, next) {
@@ -7186,6 +8140,58 @@ function jsonSyntaxErrorHandler(err, _req, res, next) {
 }
 function apiNotFoundHandler(_req, res) {
   res.status(404).json({ error: "API endpoint not found." });
+}
+
+// shared/voiceCommands.ts
+function normalizeSpeechText(raw) {
+  return String(raw || "").toLowerCase().replace(/['’]/g, "").replace(/[^a-z0-9\s-]/g, " ").replace(/\s+/g, " ").trim();
+}
+function isSleepPhrase(rawTranscript) {
+  const norm = normalizeSpeechText(rawTranscript);
+  if (!norm) return false;
+  return /\b(?:go to sleep|sleep mode|stand ?by|stop listening|mute mic|goodbye jarvis|bye jarvis|thats all jarvis|end live voice)\b/.test(
+    norm
+  );
+}
+function matchDesktopVoiceControl(rawTranscript, context = {}) {
+  const norm = normalizeSpeechText(rawTranscript);
+  if (!norm) return null;
+  if (/\b(?:reset emergency stop|clear emergency stop|unlock desktop|reset safety stop)\b/.test(norm)) {
+    return context.emergencyStopped === false ? null : "reset_emergency";
+  }
+  if (/\b(?:emergency stop|stop everything|abort everything|abort desktop|abort task|halt desktop|freeze desktop|kill switch)\b/.test(
+    norm
+  )) {
+    return "emergency_stop";
+  }
+  if (context.hasPendingApproval) {
+    if (/\b(?:do not|dont|never|cannot|cant)\s+(?:approve|allow|confirm|proceed|run|do it)\b/.test(norm) || /\b(?:deny|reject|decline|refuse|disapprove|cancel|cancel action|cancel step|skip it|stop that|no stop|no cancel)\b/.test(
+      norm
+    )) {
+      return "deny";
+    }
+    if (/\b(?:approve all safe|approve for this task|approve this task|allow all safe|allow for this task|trust this task)\b/.test(
+      norm
+    )) {
+      return "approve_safe_task";
+    }
+    if (/\b(?:approve|approve step|approve it|approve action|allow it|confirm|confirmed|go ahead|yes approve|yes confirm|yes go ahead|yes do it|yes proceed|proceed)\b/.test(
+      norm
+    )) {
+      return "approve";
+    }
+  }
+  if (/\b(?:pause task|pause desktop|pause automation|hold on)\b/.test(norm) || context.hasActiveTask && /\b(?:pause|wait a second|hold)\b/.test(norm)) {
+    return "pause";
+  }
+  if (/\b(?:resume task|resume desktop|resume automation|continue task|keep going)\b/.test(norm) || context.hasActiveTask && /\b(?:resume|continue)\b/.test(norm)) {
+    return "resume";
+  }
+  return null;
+}
+function describeApprovalForSpeech(summary) {
+  const clean = String(summary || "Sensitive desktop action").replace(/\s+/g, " ").trim().slice(0, 140);
+  return `Permission required: ${clean}. Say approve, approve for this task, or deny.`;
 }
 
 // server.ts
@@ -7446,6 +8452,95 @@ var liveGuiLaunchAppDecl = {
   ...guiLaunchAppDecl,
   behavior: Behavior.NON_BLOCKING
 };
+var runPowerShellDecl = {
+  name: "run_powershell",
+  description: "Execute a fast sub-second PowerShell command via the warm persistent Windows worker. Safe read-only/system query commands execute immediately; destructive, elevated, install, registry, download-exec, file-write, or secret-access commands are blocked until the user explicitly approves.",
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      command: { type: Type5.STRING, description: "PowerShell command to execute." },
+      timeoutMs: { type: Type5.NUMBER, description: "Optional timeout in milliseconds (default 10000)." }
+    },
+    required: ["command"]
+  }
+};
+var smartLaunchAppDecl = {
+  name: "smart_launch_app",
+  description: "Open ANY application installed on this Windows PC (Steam, Spotify, VS Code, Photoshop, VLC, Word, Excel, Discord, Chrome, Notepad, Store apps, etc.) by searching the live installed-app index (Get-StartApps, Start Menu shortcuts, Registry App Paths) with automatic visible Windows Start Search fallback and verification.",
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      appName: { type: Type5.STRING, description: "Application name to open." }
+    },
+    required: ["appName"]
+  }
+};
+var writeInAppDecl = {
+  name: "write_in_app",
+  description: "Open or focus any desktop application (e.g., Notepad, Word, VS Code, Sticky Notes), automatically dismiss safe startup popups if present, focus its editable area, write full multi-paragraph text cleanly and rapidly, and verify the live screen.",
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      appName: { type: Type5.STRING, description: "Target application name (e.g., Notepad)." },
+      text: { type: Type5.STRING, description: "Full text or multiple paragraphs to write." },
+      pressEnter: { type: Type5.BOOLEAN, description: "Optional: press Enter after writing." },
+      clearFirst: { type: Type5.BOOLEAN, description: "Optional: Ctrl+A select all before replacing." }
+    },
+    required: ["appName", "text"]
+  }
+};
+var searchInBrowserDecl = {
+  name: "search_in_browser",
+  description: "Open or focus Google Chrome or Microsoft Edge, adapt to any safe startup popup (e.g., Restore pages, Got it, Not now), focus the address bar, search Google or Bing for the query, handle cookie/consent popups safely, and verify the live results page.",
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      query: { type: Type5.STRING, description: "Search query (e.g., William Ruto)." },
+      browserName: { type: Type5.STRING, description: "Browser name (default: Google Chrome)." },
+      engine: { type: Type5.STRING, description: "Search engine: google or bing (default: google)." }
+    },
+    required: ["query"]
+  }
+};
+var getPcTelemetryDecl = {
+  name: "get_pc_telemetry",
+  description: "Read real-time PC health telemetry (CPU load, RAM used/free, uptime, battery percentage/charging on Windows, disk space, active window title, and desktop agent status).",
+  parameters: { type: Type5.OBJECT, properties: {} }
+};
+var generateBriefingDecl = {
+  name: "generate_briefing",
+  description: "Generate a concise proactive system briefing summarizing PC health, battery/storage, active windows, and current tasks.",
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      extraContext: { type: Type5.STRING, description: "Optional focus topic for the briefing." }
+    }
+  }
+};
+var liveRunPowerShellDecl = {
+  ...runPowerShellDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var liveSmartLaunchAppDecl = {
+  ...smartLaunchAppDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var liveWriteInAppDecl = {
+  ...writeInAppDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var liveSearchInBrowserDecl = {
+  ...searchInBrowserDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var liveGetPcTelemetryDecl = {
+  ...getPcTelemetryDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var liveGenerateBriefingDecl = {
+  ...generateBriefingDecl,
+  behavior: Behavior.NON_BLOCKING
+};
 async function executeSandboxedTool(code, args, skillName) {
   const activeCfg = skillName ? getActiveSkillConfigByName(__dirname2, skillName) : null;
   const { workspaceRoot } = getPipelineDirs(__dirname2);
@@ -7693,6 +8788,7 @@ function buildSystemInstruction(ctx) {
     "- When the user asks for a countdown or focus timer, call `manage_timer`.",
     "- You have a full-body physical 3D humanoid robot body in the studio bay. When the user asks you to move, walk, run, turn, come closer, wave, sit, stand, kneel, point, or look around, call `control_robot` with the matching command.",
     "- You can inspect the user desktop (`desktop_observe`), launch Windows apps strictly via visible Windows Start/Search GUI tools (`gui_launch_app` & `gui_tool_registry`), and execute autonomous multi-step workflows (`desktop_control`) with safety approval gates. Never use hidden Start-Process shortcuts, and never claim an app opened unless verified.",
+    `- The user can operate hands-free by speaking "approve", "approve all safe", "deny", "pause task", "resume task", "emergency stop", or "go to sleep". Safety approvals are enforced directly from the user's voice transcript\u2014never claim a risky action is approved until the user confirms it.`,
     "- Keep responses sharp, grounded, natural, and free of filler pleasantries."
   ].join("\n");
 }
@@ -7840,6 +8936,12 @@ async function startServer() {
             desktopControlDecl,
             guiLaunchAppDecl,
             guiToolRegistryDecl,
+            runPowerShellDecl,
+            smartLaunchAppDecl,
+            writeInAppDecl,
+            searchInBrowserDecl,
+            getPcTelemetryDecl,
+            generateBriefingDecl,
             ...dynamicDeclarations
           ]
         }
@@ -8068,6 +9170,192 @@ async function startServer() {
                   }
                 };
               }
+            }
+            if (callName === "run_powershell") {
+              const command = String(args.command || "").trim();
+              const safety = classifyPowerShellCommandSafety(command);
+              if (safety.requiresApproval) {
+                executionSteps.push({
+                  step: stepIndex,
+                  kind: "run_powershell",
+                  title: "PowerShell Safety Gate",
+                  status: "awaiting_approval",
+                  detail: safety.reason,
+                  input: { command }
+                });
+                return {
+                  functionResponse: {
+                    id: call.id,
+                    name: callName,
+                    response: {
+                      status: "requires_approval",
+                      command,
+                      safety,
+                      note: "Do NOT execute this automatically. Explain the risk plainly and ask the user for explicit approval in chat or Desktop controls."
+                    }
+                  }
+                };
+              }
+              if (!isElectronBridgeConnected()) {
+                executionSteps.push({
+                  step: stepIndex,
+                  kind: "run_powershell",
+                  title: "Run PowerShell",
+                  status: "error",
+                  detail: "Windows Electron desktop shell is not connected."
+                });
+                return {
+                  functionResponse: {
+                    id: call.id,
+                    name: callName,
+                    response: {
+                      status: "error",
+                      error: "Fast PowerShell execution requires the connected Windows Electron shell."
+                    }
+                  }
+                };
+              }
+              try {
+                const res2 = await electronBridgeClient.runPowerShell(
+                  command,
+                  typeof args.timeoutMs === "number" ? args.timeoutMs : 1e4
+                );
+                executionSteps.push({
+                  step: stepIndex,
+                  kind: "run_powershell",
+                  title: `PowerShell (${res2.durationMs}ms)`,
+                  status: res2.ok ? "completed" : "error",
+                  detail: (res2.stdout || res2.stderr || "Done").slice(0, 180),
+                  durationMs: res2.durationMs,
+                  output: res2
+                });
+                return {
+                  functionResponse: {
+                    id: call.id,
+                    name: callName,
+                    response: res2
+                  }
+                };
+              } catch (err) {
+                const errMsg = err instanceof Error ? err.message : String(err);
+                executionSteps.push({
+                  step: stepIndex,
+                  kind: "run_powershell",
+                  title: "Run PowerShell",
+                  status: "error",
+                  detail: errMsg
+                });
+                return {
+                  functionResponse: {
+                    id: call.id,
+                    name: callName,
+                    response: { status: "error", error: errMsg }
+                  }
+                };
+              }
+            }
+            if (callName === "smart_launch_app") {
+              const appName = String(args.appName || "").trim();
+              const res2 = await smartLaunchAnyInstalledApp(ai, appName, { verifyWithVision: true });
+              executionSteps.push({
+                step: stepIndex,
+                kind: "smart_launch_app",
+                title: `Smart Launch: ${appName}`,
+                status: res2.ok ? "completed" : "error",
+                detail: res2.ok ? res2.evidence : res2.error || res2.evidence,
+                durationMs: res2.durationMs,
+                output: res2
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: res2
+                }
+              };
+            }
+            if (callName === "write_in_app") {
+              const res2 = await writeTextInApp(ai, {
+                appName: String(args.appName || "").trim(),
+                text: String(args.text || ""),
+                pressEnter: Boolean(args.pressEnter),
+                clearFirst: Boolean(args.clearFirst)
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: "write_in_app",
+                title: `Write in ${String(args.appName || "app")}`,
+                status: res2.ok ? "completed" : "error",
+                detail: res2.ok ? res2.evidence : res2.error || "Write failed",
+                output: res2
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: res2
+                }
+              };
+            }
+            if (callName === "search_in_browser") {
+              const res2 = await searchInBrowser(ai, {
+                query: String(args.query || "").trim(),
+                browserName: typeof args.browserName === "string" ? args.browserName : void 0,
+                engine: args.engine === "bing" ? "bing" : "google"
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: "search_in_browser",
+                title: `Browser Search: ${String(args.query || "").slice(0, 40)}`,
+                status: res2.ok ? "completed" : "error",
+                detail: res2.ok ? res2.evidence : res2.error || "Search failed",
+                output: res2
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: res2
+                }
+              };
+            }
+            if (callName === "get_pc_telemetry") {
+              const telemetry = await collectPcTelemetry();
+              executionSteps.push({
+                step: stepIndex,
+                kind: "get_pc_telemetry",
+                title: "Read Live PC Telemetry",
+                status: "completed",
+                detail: `CPU ${telemetry.cpuUsagePct}% \xB7 RAM ${telemetry.memoryUsagePct}%`,
+                output: telemetry
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: telemetry
+                }
+              };
+            }
+            if (callName === "generate_briefing") {
+              const briefing = await generateProactiveBriefing(ai, {
+                extraContext: typeof args.extraContext === "string" ? args.extraContext : void 0
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: "generate_briefing",
+                title: "Generate System Briefing",
+                status: "completed",
+                detail: briefing.text.slice(0, 140),
+                output: briefing
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: briefing
+                }
+              };
             }
             if (callName === "auto_forge_skill") {
               const goal = String(args.goal || "").trim();
@@ -8876,6 +10164,176 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
       });
     }
   });
+  app.get("/api/proactive/status", async (_req, res) => {
+    try {
+      const telemetry = await collectPcTelemetry();
+      return res.json(getProactiveStatusSnapshot(telemetry));
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : "Unable to read PC telemetry."
+      });
+    }
+  });
+  app.get("/api/proactive/stream", (req, res) => {
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders?.();
+    const sendEvent = (payload) => {
+      try {
+        res.write(`data: ${JSON.stringify(payload)}
+
+`);
+      } catch {
+      }
+    };
+    sendEvent({
+      type: "snapshot",
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      status: getProactiveStatusSnapshot()
+    });
+    const unsub = subscribeProactiveEvents((evt) => sendEvent(evt));
+    const hb = setInterval(() => {
+      try {
+        res.write(": keepalive\n\n");
+      } catch {
+      }
+    }, 2e4);
+    hb.unref?.();
+    req.on("close", () => {
+      clearInterval(hb);
+      unsub();
+    });
+  });
+  app.post("/api/proactive/briefing", async (req, res) => {
+    try {
+      const { extraContext, routineLabel } = req.body || {};
+      const briefing = await generateProactiveBriefing(ai, {
+        extraContext: typeof extraContext === "string" ? extraContext.slice(0, 240) : void 0,
+        routineLabel: typeof routineLabel === "string" ? routineLabel.slice(0, 80) : void 0
+      });
+      return res.json({ ok: true, briefing });
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : "Unable to generate briefing."
+      });
+    }
+  });
+  app.post("/api/proactive/config", (req, res) => {
+    try {
+      const cfg = updateProactiveConfig(req.body || {});
+      return res.json({ ok: true, config: cfg });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : "Unable to update proactive config."
+      });
+    }
+  });
+  app.post("/api/proactive/routines", (req, res) => {
+    try {
+      const body = req.body || {};
+      const routine = addOrUpdateRoutine({
+        id: typeof body.id === "string" ? body.id : void 0,
+        label: String(body.label || ""),
+        timeHHMM: String(body.timeHHMM || ""),
+        prompt: typeof body.prompt === "string" ? body.prompt : void 0,
+        enabled: typeof body.enabled === "boolean" ? body.enabled : void 0
+      });
+      return res.json({ ok: true, routine });
+    } catch (err) {
+      return res.status(400).json({
+        error: err instanceof Error ? err.message : "Unable to save routine."
+      });
+    }
+  });
+  app.delete("/api/proactive/routines/:id", (req, res) => {
+    const removed = removeProactiveRoutine(String(req.params.id || ""));
+    if (!removed) {
+      return res.status(404).json({ error: "Routine not found." });
+    }
+    return res.json({ ok: true });
+  });
+  app.post("/api/desktop/powershell", async (req, res) => {
+    const { command, timeoutMs, approved } = req.body || {};
+    const cmd = typeof command === "string" ? command.trim() : "";
+    const safety = classifyPowerShellCommandSafety(cmd);
+    if (safety.riskLevel === "blocked") {
+      return res.status(400).json({ ok: false, error: safety.reason, safety });
+    }
+    if (safety.requiresApproval && approved !== true) {
+      return res.status(403).json({
+        ok: false,
+        requiresApproval: true,
+        safety,
+        error: safety.reason
+      });
+    }
+    if (!isElectronBridgeConnected()) {
+      return res.status(503).json({
+        ok: false,
+        safety,
+        error: "Fast PowerShell execution requires the connected Windows Electron desktop shell."
+      });
+    }
+    try {
+      const result = await electronBridgeClient.runPowerShell(
+        cmd,
+        typeof timeoutMs === "number" ? timeoutMs : 1e4
+      );
+      return res.json({ ...result, safety });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        safety,
+        error: err instanceof Error ? err.message : "PowerShell execution failed."
+      });
+    }
+  });
+  app.get("/api/desktop/installed-apps", async (_req, res) => {
+    if (!isElectronBridgeConnected()) {
+      return res.json({ connected: false, apps: [], count: 0 });
+    }
+    try {
+      const apps = await electronBridgeClient.discoverInstalledApps();
+      return res.json({ connected: true, apps, count: apps.length });
+    } catch (err) {
+      return res.status(500).json({
+        connected: true,
+        apps: [],
+        count: 0,
+        error: err instanceof Error ? err.message : "Unable to discover installed apps."
+      });
+    }
+  });
+  app.post("/api/desktop/smart-launch", async (req, res) => {
+    const { appName, verifyWithVision } = req.body || {};
+    if (!appName || typeof appName !== "string" || !appName.trim()) {
+      return res.status(400).json({ ok: false, error: "appName is required." });
+    }
+    const result = await smartLaunchAnyInstalledApp(ai, appName.trim(), {
+      verifyWithVision: verifyWithVision !== false
+    });
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+  app.post("/api/desktop/write-in-app", async (req, res) => {
+    const { appName, text, pressEnter, clearFirst } = req.body || {};
+    const result = await writeTextInApp(ai, {
+      appName: String(appName || ""),
+      text: String(text || ""),
+      pressEnter: Boolean(pressEnter),
+      clearFirst: Boolean(clearFirst)
+    });
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+  app.post("/api/desktop/browser-search", async (req, res) => {
+    const { query, browserName, engine } = req.body || {};
+    const result = await searchInBrowser(ai, {
+      query: String(query || ""),
+      browserName: typeof browserName === "string" ? browserName : void 0,
+      engine: engine === "bing" ? "bing" : "google"
+    });
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
   app.get("/api/orb/state", (_req, res) => {
     return res.json({
       state: orbStateController.getSnapshot(),
@@ -8992,6 +10450,7 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
   const ALLOWED_ORB_COMMANDS = /* @__PURE__ */ new Set([
     "open-chat",
     "activate-voice",
+    "toggle-hands-free",
     "stop-operation",
     "view-task",
     "open-settings",
@@ -9086,6 +10545,124 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
         clientWs.send(JSON.stringify(payload));
       }
     };
+    let liveUtteranceBuffer = "";
+    let lastVoiceControlKey = "";
+    let lastVoiceControlAt = 0;
+    const announcedApprovalIds = /* @__PURE__ */ new Set();
+    const onDesktopEventForLive = (evt) => {
+      if (isClosed) return;
+      const task = evt?.status?.activeTask;
+      const pending = task?.pendingApproval;
+      if (task?.id && pending?.id && pending.status === "pending" && !announcedApprovalIds.has(pending.id)) {
+        announcedApprovalIds.add(pending.id);
+        sendJson({
+          type: "desktopPrompt",
+          kind: "approval_needed",
+          taskId: task.id,
+          approvalId: pending.id,
+          text: describeApprovalForSpeech(pending.summary || "Sensitive desktop action")
+        });
+      }
+    };
+    desktopEvents.on("update", onDesktopEventForLive);
+    const handleLiveVoiceTranscriptControl = (chunk) => {
+      liveUtteranceBuffer = `${liveUtteranceBuffer} ${chunk}`.replace(/\s+/g, " ").trim().slice(-240);
+      const runtime = getDesktopRuntimeStatus();
+      const activeTask = runtime.activeTask;
+      const hasPendingApproval = Boolean(activeTask?.pendingApproval?.status === "pending");
+      const hasActiveTask = Boolean(
+        activeTask && (activeTask.status === "running" || activeTask.status === "paused" || activeTask.status === "awaiting_approval")
+      );
+      const action = matchDesktopVoiceControl(liveUtteranceBuffer, {
+        hasPendingApproval,
+        hasActiveTask,
+        emergencyStopped: runtime.emergencyStopped
+      });
+      const now = Date.now();
+      const dedupeKey = `${action || ""}:${activeTask?.pendingApproval?.id || activeTask?.id || "global"}`;
+      if (action && !(dedupeKey === lastVoiceControlKey && now - lastVoiceControlAt < 2500)) {
+        lastVoiceControlKey = dedupeKey;
+        lastVoiceControlAt = now;
+        liveUtteranceBuffer = "";
+        try {
+          if (action === "emergency_stop") {
+            triggerGlobalEmergencyStop("Spoken voice command: Emergency stop");
+            sendJson({
+              type: "voiceControl",
+              action,
+              message: "Emergency stop activated. All desktop actions halted."
+            });
+          } else if (action === "reset_emergency") {
+            resetGlobalEmergencyStop();
+            sendJson({
+              type: "voiceControl",
+              action,
+              message: "Emergency stop cleared. Ready for commands."
+            });
+          } else if (action === "approve" && activeTask?.id) {
+            resolveDesktopApproval(activeTask.id, { approved: true, approveAllSafeForTask: false });
+            sendJson({
+              type: "voiceControl",
+              action,
+              taskId: activeTask.id,
+              message: "Approved. Proceeding with the step."
+            });
+          } else if (action === "approve_safe_task" && activeTask?.id) {
+            resolveDesktopApproval(activeTask.id, { approved: true, approveAllSafeForTask: true });
+            sendJson({
+              type: "voiceControl",
+              action,
+              taskId: activeTask.id,
+              message: "Approved for the rest of this task."
+            });
+          } else if (action === "deny" && activeTask?.id) {
+            resolveDesktopApproval(activeTask.id, { approved: false, approveAllSafeForTask: false });
+            sendJson({
+              type: "voiceControl",
+              action,
+              taskId: activeTask.id,
+              message: "Action rejected and stopped."
+            });
+          } else if (action === "pause" && activeTask?.id && activeTask.status === "running") {
+            pauseDesktopTask(activeTask.id);
+            sendJson({
+              type: "voiceControl",
+              action,
+              taskId: activeTask.id,
+              message: "Desktop task paused."
+            });
+          } else if (action === "resume" && activeTask?.id && activeTask.status === "paused") {
+            resumeDesktopTask(activeTask.id);
+            sendJson({
+              type: "voiceControl",
+              action,
+              taskId: activeTask.id,
+              message: "Desktop task resumed."
+            });
+          }
+        } catch (err) {
+          sendJson({
+            type: "voiceControl",
+            action,
+            message: err instanceof Error ? err.message : "Unable to apply voice command."
+          });
+        }
+        return;
+      }
+      if (!hasPendingApproval && isSleepPhrase(liveUtteranceBuffer)) {
+        const sleepKey = "sleep:global";
+        if (!(sleepKey === lastVoiceControlKey && now - lastVoiceControlAt < 2500)) {
+          lastVoiceControlKey = sleepKey;
+          lastVoiceControlAt = now;
+          liveUtteranceBuffer = "";
+          sendJson({
+            type: "voiceControl",
+            action: "sleep",
+            message: "Standing by. Say Hey Jarvis to wake me."
+          });
+        }
+      }
+    };
     clientWs.on("message", async (raw) => {
       try {
         let msg;
@@ -9144,6 +10721,12 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
                 liveDesktopObserveDecl,
                 liveDesktopControlDecl,
                 liveGuiLaunchAppDecl,
+                liveRunPowerShellDecl,
+                liveSmartLaunchAppDecl,
+                liveWriteInAppDecl,
+                liveSearchInBrowserDecl,
+                liveGetPcTelemetryDecl,
+                liveGenerateBriefingDecl,
                 ...liveDynamicDecls
               ]
             }
@@ -9171,6 +10754,7 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
                     type: "inputTranscript",
                     text: content.inputTranscription.text
                   });
+                  handleLiveVoiceTranscriptControl(content.inputTranscription.text);
                 }
                 if (content?.outputTranscription?.text) {
                   sendJson({
@@ -9187,6 +10771,7 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
                   sendJson({ type: "interrupted" });
                 }
                 if (content?.turnComplete) {
+                  liveUtteranceBuffer = "";
                   sendJson({ type: "turnComplete" });
                 }
                 for (const call of message.toolCall?.functionCalls ?? []) {
@@ -9402,6 +10987,136 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
                       continue;
                     }
                   }
+                  if (callName === "run_powershell") {
+                    const command = String(callArgs.command || "").trim();
+                    const safety = classifyPowerShellCommandSafety(command);
+                    if (safety.requiresApproval) {
+                      liveSession?.sendToolResponse({
+                        functionResponses: [
+                          {
+                            id: call.id,
+                            name: callName,
+                            response: {
+                              status: "requires_approval",
+                              command,
+                              safety,
+                              note: "Tell the user this PowerShell command needs explicit approval before running and explain why briefly."
+                            }
+                          }
+                        ]
+                      });
+                      continue;
+                    }
+                    try {
+                      if (!isElectronBridgeConnected()) {
+                        throw new Error("Fast PowerShell execution requires the connected Windows Electron shell.");
+                      }
+                      const result = await electronBridgeClient.runPowerShell(
+                        command,
+                        typeof callArgs.timeoutMs === "number" ? callArgs.timeoutMs : 1e4
+                      );
+                      liveSession?.sendToolResponse({
+                        functionResponses: [
+                          {
+                            id: call.id,
+                            name: callName,
+                            response: result
+                          }
+                        ]
+                      });
+                    } catch (err) {
+                      liveSession?.sendToolResponse({
+                        functionResponses: [
+                          {
+                            id: call.id,
+                            name: callName,
+                            response: {
+                              status: "error",
+                              error: err instanceof Error ? err.message : "PowerShell failed"
+                            }
+                          }
+                        ]
+                      });
+                    }
+                    continue;
+                  }
+                  if (callName === "smart_launch_app") {
+                    const appName = String(callArgs.appName || "").trim();
+                    const result = await smartLaunchAnyInstalledApp(ai, appName, { verifyWithVision: true });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result
+                        }
+                      ]
+                    });
+                    continue;
+                  }
+                  if (callName === "write_in_app") {
+                    const result = await writeTextInApp(ai, {
+                      appName: String(callArgs.appName || "").trim(),
+                      text: String(callArgs.text || ""),
+                      pressEnter: Boolean(callArgs.pressEnter),
+                      clearFirst: Boolean(callArgs.clearFirst)
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result
+                        }
+                      ]
+                    });
+                    continue;
+                  }
+                  if (callName === "search_in_browser") {
+                    const result = await searchInBrowser(ai, {
+                      query: String(callArgs.query || "").trim(),
+                      browserName: typeof callArgs.browserName === "string" ? callArgs.browserName : void 0,
+                      engine: callArgs.engine === "bing" ? "bing" : "google"
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result
+                        }
+                      ]
+                    });
+                    continue;
+                  }
+                  if (callName === "get_pc_telemetry") {
+                    const telemetry = await collectPcTelemetry();
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: telemetry
+                        }
+                      ]
+                    });
+                    continue;
+                  }
+                  if (callName === "generate_briefing") {
+                    const briefing = await generateProactiveBriefing(ai, {
+                      extraContext: typeof callArgs.extraContext === "string" ? callArgs.extraContext : void 0
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: briefing
+                        }
+                      ]
+                    });
+                    continue;
+                  }
                   if (callName === "remember_fact" || callName === "create_task" || callName === "manage_timer" || callName === "control_robot") {
                     sendJson({
                       type: "toolAction",
@@ -9488,6 +11203,7 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
     clientWs.on("close", () => {
       isClosed = true;
       clearInterval(wsHeartbeat);
+      desktopEvents.off("update", onDesktopEventForLive);
       endLiveListening();
       try {
         liveSession?.close();
@@ -9507,6 +11223,7 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
     forceExitTimer.unref?.();
     orbStateController.clearTransientOperationsOnShutdown();
     orbStateController.dispose();
+    stopProactiveMonitor();
     for (const client of wss.clients) {
       try {
         client.close(1001, "Server shutting down");
@@ -9529,7 +11246,9 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
   });
   server.on("close", () => {
     orbStateController.clearTransientOperationsOnShutdown();
+    stopProactiveMonitor();
   });
+  startProactiveMonitor(() => ai, 3e4);
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`Jarvis-Soul server running on http://0.0.0.0:${PORT}`);
   });

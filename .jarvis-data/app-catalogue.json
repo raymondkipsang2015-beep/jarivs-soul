@@ -39,9 +39,9 @@
       "calculator"
     ],
     "installed": true,
-    "launchCount": 10,
-    "lastSuccessAt": "2026-12-13T10:19:10.125Z",
-    "lastLaunchDurationMs": 159,
+    "launchCount": 14,
+    "lastSuccessAt": "2026-12-29T07:12:59.320Z",
+    "lastLaunchDurationMs": 184,
     "lastObservedResult": "Verified \"Calculator\" (CalculatorApp) via foreground_change"
   },
   {

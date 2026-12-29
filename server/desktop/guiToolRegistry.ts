@@ -1395,3 +1395,209 @@ export async function runGuiAcceptanceBenchmarkSuite(
     ranAt: new Date().toISOString(),
   };
 }
+
+export interface SmartLaunchResult {
+  ok: boolean;
+  appName: string;
+  method: 'installed_app_index' | 'windows_search_gui' | 'focused_existing' | 'unavailable';
+  matchedAppName?: string;
+  windowTitle?: string;
+  processName?: string;
+  handle?: string;
+  durationMs: number;
+  evidence: string;
+  error?: string;
+  visionVerification?: VisionLaunchVerification | null;
+}
+
+export function matchInstalledAppFuzzy<T extends { name: string }>(
+  apps: T[],
+  query: string,
+): { app: T; score: number } | null {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q || !Array.isArray(apps) || apps.length === 0) return null;
+
+  let best: T | null = null;
+  let bestScore = 0;
+
+  for (const app of apps) {
+    const name = String(app.name || '').trim().toLowerCase();
+    if (!name) continue;
+    let score = 0;
+    if (name === q) {
+      score = 100;
+    } else if (name.startsWith(q)) {
+      score = 85;
+    } else if (name.includes(q)) {
+      score = 70;
+    } else if (q.includes(name) && name.length >= 4) {
+      score = 55;
+    } else {
+      const tokens = q.split(/\s+/).filter((t) => t.length >= 2);
+      if (tokens.length > 0) {
+        const hits = tokens.filter((t) => name.includes(t)).length;
+        if (hits === tokens.length) {
+          score = 62;
+        } else if (hits > 0) {
+          score = Math.round(45 * (hits / tokens.length));
+        }
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = app;
+    }
+  }
+
+  return best && bestScore >= 40 ? { app: best, score: bestScore } : null;
+}
+
+export async function smartLaunchAnyInstalledApp(
+  ai: GoogleGenAI | null,
+  appName: string,
+  options?: { verifyWithVision?: boolean; startupTimeoutMs?: number },
+): Promise<SmartLaunchResult> {
+  const t0 = performance.now();
+  const cleanName = String(appName || '').trim();
+  if (!cleanName) {
+    return {
+      ok: false,
+      appName: '',
+      method: 'unavailable',
+      durationMs: 0,
+      evidence: 'No application name provided.',
+      error: 'appName is required.',
+    };
+  }
+
+  if (desktopEmergencyStop.isStopped()) {
+    return {
+      ok: false,
+      appName: cleanName,
+      method: 'unavailable',
+      durationMs: 0,
+      evidence: 'Blocked by Emergency Stop.',
+      error: desktopEmergencyStop.getReason() || 'Emergency Stop is latched.',
+    };
+  }
+
+  if (!isWindowsNativeReady()) {
+    return {
+      ok: false,
+      appName: cleanName,
+      method: 'unavailable',
+      durationMs: Math.round(performance.now() - t0),
+      evidence: 'Windows Electron bridge is not connected.',
+      error: 'Universal installed app launching requires the JARVIS-SOUL Windows Electron desktop shell.',
+    };
+  }
+
+  const lookup = appCatalogue.lookup(cleanName);
+  const resolvedName = lookup.resolvedSearchTerm || cleanName;
+  const hints = {
+    target: resolvedName,
+    processHints: lookup.exactMatch?.processHints || [resolvedName.toLowerCase()],
+    windowTitleHints: lookup.exactMatch?.windowTitleHints || [resolvedName.toLowerCase()],
+  };
+
+  // 1. Check if already open and focus cleanly
+  const openWindows = await electronBridgeClient.listWindows().catch(() => []);
+  const existing = openWindows.find((w) => matchWindowAgainstHints(w, hints));
+  if (existing) {
+    await serializedInputQueue.enqueue(`Focus existing ${existing.title}`, () =>
+      electronBridgeClient.appControl({
+        action: 'focus_window',
+        handle: existing.handle,
+        target: existing.title,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 90));
+    return {
+      ok: true,
+      appName: cleanName,
+      method: 'focused_existing',
+      matchedAppName: existing.title,
+      windowTitle: existing.title,
+      processName: existing.processName,
+      handle: existing.handle,
+      durationMs: Math.round(performance.now() - t0),
+      evidence: `Focused already-open window "${existing.title}" (${existing.processName}).`,
+    };
+  }
+
+  // 2. Fast universal installed-app index launch (Get-StartApps + Start Menu .lnk + Registry App Paths)
+  try {
+    const fast = await electronBridgeClient.fastLaunchInstalledApp(
+      resolvedName,
+      options?.startupTimeoutMs ?? 2500,
+    );
+    if (fast.launched) {
+      const win = fast.window || fast.foregroundWindow || null;
+      let visionVerification: VisionLaunchVerification | null = null;
+      if (options?.verifyWithVision && (ai || hasAnyAiProviderConfigured()) && win) {
+        try {
+          const cap = await captureFastStartFrame({ scope: 'full', format: 'jpeg' });
+          visionVerification = await verifyAppLaunchWithVision(ai, {
+            imageBase64: cap.base64,
+            mimeType: cap.mimeType,
+            requestedApp: cleanName,
+            resolvedSearchTerm: resolvedName,
+            windowTitle: win.title,
+            processName: win.processName,
+          });
+        } catch {
+          visionVerification = null;
+        }
+      }
+      if (fast.windowMatched && win) {
+        return {
+          ok: true,
+          appName: cleanName,
+          method: 'installed_app_index',
+          matchedAppName: fast.matchedApp?.name || win.title,
+          windowTitle: win.title,
+          processName: win.processName,
+          handle: win.handle,
+          durationMs: Math.round(performance.now() - t0),
+          evidence: `Launched "${fast.matchedApp?.name || cleanName}" directly from installed app index (${fast.matchedApp?.source || 'windows'}) in ${fast.durationMs}ms.`,
+          visionVerification,
+        };
+      }
+    }
+  } catch {
+    // Fall through cleanly to visible Windows Start Search GUI fallback
+  }
+
+  // 3. Visible Windows Start Search GUI fallback (works for aliases and Store apps)
+  const guiRes = await runAiGuiAppLaunch(ai, cleanName, {
+    skipAiPlanner: true,
+    verifyWithVision: options?.verifyWithVision ?? true,
+    startupTimeoutMs: options?.startupTimeoutMs ?? 2500,
+  });
+
+  if (guiRes.status === 'succeeded' || guiRes.status === 'focused_existing') {
+    return {
+      ok: true,
+      appName: cleanName,
+      method: 'windows_search_gui',
+      matchedAppName: guiRes.matchedWindow?.title || cleanName,
+      windowTitle: guiRes.matchedWindow?.title,
+      processName: guiRes.matchedWindow?.processName,
+      handle: guiRes.matchedWindow?.handle,
+      durationMs: Math.round(performance.now() - t0),
+      evidence: guiRes.evidence,
+      visionVerification: guiRes.visionVerification,
+    };
+  }
+
+  return {
+    ok: false,
+    appName: cleanName,
+    method: 'windows_search_gui',
+    durationMs: Math.round(performance.now() - t0),
+    evidence: guiRes.evidence,
+    error: guiRes.error || `Could not locate or open "${cleanName}" on this PC.`,
+    visionVerification: guiRes.visionVerification,
+  };
+}
+
