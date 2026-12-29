@@ -70,16 +70,54 @@ export function playWakeChime(): void {
   }
 }
 
+let cachedLocalVoice: SpeechSynthesisVoice | null = null;
+let voicesHookAttached = false;
+
+function selectBestLocalVoice(): SpeechSynthesisVoice | null {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
+  const voices = window.speechSynthesis.getVoices();
+  if (!voices.length) return null;
+  const localEn = voices.filter((v) => v.localService && /^en/i.test(v.lang));
+  if (localEn.length > 0) {
+    const preferred = localEn.find((v) =>
+      /mark|david|aria|guy|zira|samantha|natural|google us/i.test(v.name),
+    );
+    return preferred || localEn[0];
+  }
+  return voices.find((v) => /^en/i.test(v.lang)) || voices[0];
+}
+
+export function warmUpSpeechVoices(): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  try {
+    cachedLocalVoice = selectBestLocalVoice();
+    if (!voicesHookAttached) {
+      voicesHookAttached = true;
+      window.speechSynthesis.onvoiceschanged = () => {
+        cachedLocalVoice = selectBestLocalVoice();
+      };
+    }
+  } catch {
+    // ignore speech warm-up errors
+  }
+}
+
 export function speakSystemCue(text: string): void {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
   const clean = text.trim();
   if (!clean) return;
   try {
+    if (!cachedLocalVoice) {
+      cachedLocalVoice = selectBestLocalVoice();
+    }
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(clean);
-    utter.rate = 1.04;
+    if (cachedLocalVoice) {
+      utter.voice = cachedLocalVoice;
+    }
+    utter.rate = 1.08;
     utter.pitch = 1.0;
-    utter.volume = 0.92;
+    utter.volume = 0.94;
     window.speechSynthesis.speak(utter);
   } catch {
     // ignore speech synthesis errors
@@ -100,6 +138,9 @@ export function speakDocumentChunks(text: string, maxChunkChars = 220): void {
   const normalized = String(text || '').replace(/\s+/g, ' ').trim();
   if (!normalized) return;
   try {
+    if (!cachedLocalVoice) {
+      cachedLocalVoice = selectBestLocalVoice();
+    }
     window.speechSynthesis.cancel();
     const sentences = normalized.match(/[^.!?]+[.!?]*/g) || [normalized];
     let buffer = '';
@@ -117,9 +158,12 @@ export function speakDocumentChunks(text: string, maxChunkChars = 220): void {
     if (buffer) chunks.push(buffer);
     for (const chunk of chunks.slice(0, 20)) {
       const utter = new SpeechSynthesisUtterance(chunk);
-      utter.rate = 1.04;
+      if (cachedLocalVoice) {
+        utter.voice = cachedLocalVoice;
+      }
+      utter.rate = 1.08;
       utter.pitch = 1.0;
-      utter.volume = 0.92;
+      utter.volume = 0.94;
       window.speechSynthesis.speak(utter);
     }
   } catch {

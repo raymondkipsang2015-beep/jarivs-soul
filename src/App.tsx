@@ -34,12 +34,14 @@ import {
   playWakeChime,
   speakSystemCue,
   startStandbySpeechListener,
+  warmUpSpeechVoices,
 } from './lib/handsFreeVoice';
 import {
   describeApprovalForSpeech,
   matchDesktopVoiceControl,
   matchWakePhrase,
 } from '../shared/voiceCommands';
+import { parseFastVoiceIntent } from '../shared/fastVoiceIntent';
 import { NeuralOrbCanvas } from './components/NeuralOrbCanvas';
 import { OrbCompactMenuWindow } from './components/OrbCompactMenuWindow';
 import { SoulCoreViewport } from './components/SoulCoreViewport';
@@ -1566,6 +1568,7 @@ export default function App() {
           setLiveConnecting(false);
           setLiveConnected(true);
           setPresenceState('listening');
+          playerRef.current?.prewarm();
 
           const queuedWakeCmd = pendingWakeCommandRef.current.trim();
           if (queuedWakeCmd && ws.readyState === WebSocket.OPEN) {
@@ -1573,10 +1576,11 @@ export default function App() {
             ws.send(JSON.stringify({ type: 'text', text: queuedWakeCmd }));
           }
 
-          const inputCtx = new AudioContext({ sampleRate: 16000 });
+          const inputCtx = new AudioContext({ sampleRate: 16000, latencyHint: 'interactive' });
           inputAudioCtxRef.current = inputCtx;
           const source = inputCtx.createMediaStreamSource(stream);
-          const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+          // 1024 samples @ 16kHz = 64ms packets (4x lower capture latency than 4096 / 256ms).
+          const processor = inputCtx.createScriptProcessor(1024, 1, 1);
           processorRef.current = processor;
 
           source.connect(processor);
@@ -1736,6 +1740,7 @@ export default function App() {
 
   // Standby wake-word & spoken approval/emergency-stop listener (active when Live Voice is off)
   useEffect(() => {
+    warmUpSpeechVoices();
     if (!handsFreeEnabled || !handsFreeSupported || liveConnected || liveConnecting) {
       return;
     }
@@ -1839,7 +1844,27 @@ export default function App() {
         }
 
         wakeTriggeredAtRef.current = now;
-        pendingWakeCommandRef.current = wake.trailingCommand;
+        const trailing = wake.trailingCommand.trim();
+        // Fast-path: execute ordinary PC commands in milliseconds without waiting for a Live WS handshake.
+        if (trailing && parseFastVoiceIntent(trailing)) {
+          playWakeChime();
+          void fetch('/api/desktop/voice-command', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ command: trailing, approved: false }),
+          })
+            .then((r) => r.json())
+            .then((res: { spokenReply?: string; ok?: boolean }) => {
+              if (res?.spokenReply) {
+                speakSystemCue(res.spokenReply);
+              }
+            })
+            .catch(() => {
+              speakSystemCue('Could not execute that command right now.');
+            });
+          return;
+        }
+        pendingWakeCommandRef.current = trailing;
         playWakeChime();
         void toggleLiveSessionRef.current();
       },

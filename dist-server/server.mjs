@@ -2,14 +2,16 @@
 import "dotenv/config";
 import express from "express";
 import http from "http";
-import path7 from "path";
-import fs8 from "fs";
+import path9 from "path";
+import fs9 from "fs";
 import { fileURLToPath as fileURLToPath2 } from "url";
 import { WebSocketServer, WebSocket } from "ws";
 import {
   Behavior,
+  EndSensitivity,
   GoogleGenAI as GoogleGenAI6,
   Modality,
+  StartSensitivity,
   Type as Type5
 } from "@google/genai";
 
@@ -9047,6 +9049,1344 @@ async function executeCloseUnnecessaryWindows(options) {
   };
 }
 
+// server/desktop/systemOps.ts
+import { execFile as execFile3 } from "node:child_process";
+import dns from "node:dns/promises";
+import fs8 from "node:fs";
+import net from "node:net";
+import os3 from "node:os";
+import path7 from "node:path";
+import { promisify as promisify3 } from "node:util";
+var execFileAsync3 = promisify3(execFile3);
+var SAFE_HOSTNAME_RE = /^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$|^localhost$/;
+var CATEGORY_BY_EXT = {
+  ".pdf": "Documents",
+  ".doc": "Documents",
+  ".docx": "Documents",
+  ".txt": "Documents",
+  ".md": "Documents",
+  ".rtf": "Documents",
+  ".odt": "Documents",
+  ".csv": "Spreadsheets",
+  ".tsv": "Spreadsheets",
+  ".xls": "Spreadsheets",
+  ".xlsx": "Spreadsheets",
+  ".ods": "Spreadsheets",
+  ".ppt": "Presentations",
+  ".pptx": "Presentations",
+  ".png": "Images",
+  ".jpg": "Images",
+  ".jpeg": "Images",
+  ".gif": "Images",
+  ".webp": "Images",
+  ".svg": "Images",
+  ".bmp": "Images",
+  ".mp4": "Videos",
+  ".mkv": "Videos",
+  ".avi": "Videos",
+  ".mov": "Videos",
+  ".webm": "Videos",
+  ".mp3": "Audio",
+  ".wav": "Audio",
+  ".flac": "Audio",
+  ".m4a": "Audio",
+  ".ogg": "Audio",
+  ".zip": "Archives",
+  ".rar": "Archives",
+  ".7z": "Archives",
+  ".tar": "Archives",
+  ".gz": "Archives",
+  ".exe": "Installers",
+  ".msi": "Installers",
+  ".msix": "Installers",
+  ".ts": "Code",
+  ".tsx": "Code",
+  ".js": "Code",
+  ".jsx": "Code",
+  ".py": "Code",
+  ".json": "Code",
+  ".html": "Code",
+  ".css": "Code",
+  ".sql": "Code",
+  ".ps1": "Code"
+};
+var SENSITIVE_SKIP_RE = /(^\.env(\.|$)|id_rsa|id_ed25519|\.pem$|\.key$|\.pfx$|credentials\.json|secrets\.json|^\.jarvis)/i;
+async function diagnosePerformanceCulprits(limit = 8) {
+  const t0 = Date.now();
+  const totalRam = os3.totalmem();
+  const freeRam = os3.freemem();
+  const totalRamGb = Number((totalRam / 1024 ** 3).toFixed(2));
+  const freeRamGb = Number((freeRam / 1024 ** 3).toFixed(2));
+  const ramUsedPct = Number(((totalRam - freeRam) / Math.max(1, totalRam) * 100).toFixed(1));
+  const cpuCores = os3.cpus().length || 1;
+  const loadAvg1m = Number((os3.loadavg()[0] || 0).toFixed(2));
+  const safeLimit = Math.max(3, Math.min(20, Math.round(limit)));
+  let topMemoryProcesses = [];
+  let source = "os_only";
+  if (process.platform === "win32" && isElectronBridgeConnected()) {
+    try {
+      const psCmd = `Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First ${safeLimit} Id,ProcessName,@{N='MemMB';E={[math]::Round($_.WorkingSet64/1MB,1)}},@{N='CPU';E={[math]::Round($_.CPU,1)}} | ConvertTo-Json -Compress`;
+      const out = await electronBridgeClient.runPowerShell(psCmd, 6e3);
+      if (out.ok && out.stdout?.trim()) {
+        const parsed = JSON.parse(out.stdout.trim());
+        const arr = Array.isArray(parsed) ? parsed : [parsed];
+        topMemoryProcesses = arr.map((p) => ({
+          pid: Number(p.Id || 0),
+          name: String(p.ProcessName || "unknown"),
+          memoryMb: Number(p.MemMB || 0),
+          cpuPct: Number(p.CPU || 0)
+        }));
+        source = "windows_powershell";
+      }
+    } catch {
+    }
+  } else if (process.platform !== "win32") {
+    try {
+      const { stdout } = await execFileAsync3(
+        "ps",
+        ["-eo", "pid,pcpu,rss,comm", "--sort=-rss"],
+        { timeout: 3e3, maxBuffer: 512 * 1024 }
+      );
+      const lines = stdout.trim().split(/\r?\n/).slice(1, safeLimit + 1);
+      topMemoryProcesses = lines.map((line) => {
+        const m = line.trim().match(/^(\d+)\s+([\d.]+)\s+(\d+)\s+(.+)$/);
+        if (!m) return null;
+        return {
+          pid: Number(m[1]),
+          cpuPct: Number(m[2]),
+          memoryMb: Number((Number(m[3]) / 1024).toFixed(1)),
+          name: m[4].trim()
+        };
+      }).filter((x) => Boolean(x));
+      source = "os_ps";
+    } catch {
+      source = "os_only";
+    }
+  }
+  const culprits = [];
+  if (ramUsedPct >= 82) {
+    culprits.push(`High RAM pressure (${ramUsedPct}% used, ${freeRamGb} GB free of ${totalRamGb} GB).`);
+  }
+  for (const p of topMemoryProcesses.slice(0, 3)) {
+    if (p.memoryMb >= 750) {
+      culprits.push(`"${p.name}" (PID ${p.pid}) is using ${p.memoryMb} MB RAM.`);
+    } else if (p.cpuPct >= 50) {
+      culprits.push(`"${p.name}" (PID ${p.pid}) is using high CPU (${p.cpuPct}).`);
+    }
+  }
+  const topLead = topMemoryProcesses[0] ? `Top memory process: ${topMemoryProcesses[0].name} (${topMemoryProcesses[0].memoryMb} MB).` : "Process list unavailable in this environment.";
+  const summary = culprits.length > 0 ? `${culprits[0]} ${topLead}` : `System looks healthy: ${ramUsedPct}% RAM used (${freeRamGb} GB free). ${topLead}`;
+  return {
+    ok: true,
+    platform: process.platform,
+    cpuCores,
+    totalRamGb,
+    freeRamGb,
+    ramUsedPct,
+    loadAvg1m,
+    topMemoryProcesses,
+    culprits,
+    summary,
+    source,
+    durationMs: Date.now() - t0
+  };
+}
+async function runNetworkDiagnostics(targetHost = "www.google.com") {
+  const t0 = Date.now();
+  const host = String(targetHost || "www.google.com").trim();
+  if (!SAFE_HOSTNAME_RE.test(host)) {
+    return {
+      ok: false,
+      host,
+      interfaces: [],
+      dnsOk: false,
+      resolvedAddress: null,
+      tcpReachable: false,
+      tcpLatencyMs: null,
+      summary: "Invalid hostname provided for network diagnostics.",
+      error: "Invalid hostname format.",
+      durationMs: Date.now() - t0
+    };
+  }
+  const rawIfs = os3.networkInterfaces();
+  const interfaces = [];
+  for (const [name, list] of Object.entries(rawIfs)) {
+    for (const entry of list || []) {
+      if (!entry.internal) {
+        interfaces.push({ name, address: entry.address, family: String(entry.family) });
+      }
+    }
+  }
+  let dnsOk = false;
+  let resolvedAddress = null;
+  try {
+    const res = await dns.lookup(host);
+    dnsOk = true;
+    resolvedAddress = res.address;
+  } catch {
+    dnsOk = false;
+  }
+  let tcpReachable = false;
+  let tcpLatencyMs = null;
+  if (dnsOk && resolvedAddress) {
+    const probeStart = Date.now();
+    tcpReachable = await new Promise((resolve) => {
+      const sock = new net.Socket();
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        sock.destroy();
+        resolve(ok);
+      };
+      sock.setTimeout(2500);
+      sock.once("connect", () => done(true));
+      sock.once("timeout", () => done(false));
+      sock.once("error", () => done(false));
+      sock.connect(443, resolvedAddress);
+    });
+    if (tcpReachable) {
+      tcpLatencyMs = Date.now() - probeStart;
+    }
+  }
+  const summary = tcpReachable ? `Connected: ${host} resolved (${resolvedAddress}) and responded on HTTPS/443 in ${tcpLatencyMs}ms.` : dnsOk ? `DNS resolved ${host} (${resolvedAddress}) but TCP/443 probe timed out or was blocked.` : `Unable to resolve ${host}. Check Wi-Fi, Ethernet, or DNS settings.`;
+  return {
+    ok: true,
+    host,
+    interfaces: interfaces.slice(0, 8),
+    dnsOk,
+    resolvedAddress,
+    tcpReachable,
+    tcpLatencyMs,
+    summary,
+    durationMs: Date.now() - t0
+  };
+}
+function parseDelimitedLine(line, delimiter) {
+  const out = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === delimiter && !inQuotes) {
+      out.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur.trim());
+  return out;
+}
+function analyzeSpreadsheetCsv(filePath, options) {
+  const check = resolveSafeUserPath(filePath, options?.allowedRoots || getDefaultSafeFileRoots());
+  if (!check.ok) return { ok: false, error: check.error };
+  const ext = path7.extname(check.resolved).toLowerCase();
+  if (ext !== ".csv" && ext !== ".tsv") {
+    return {
+      ok: false,
+      error: `Expected a .csv or .tsv spreadsheet (got ${ext || "no extension"}).`
+    };
+  }
+  try {
+    const st = fs8.statSync(check.resolved);
+    if (st.size > 4 * 1024 * 1024) {
+      return { ok: false, error: "Spreadsheet exceeds 4 MB safe analysis limit." };
+    }
+    const raw = fs8.readFileSync(check.resolved, "utf8");
+    const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    if (lines.length === 0) {
+      return { ok: true, path: check.resolved, columns: [], rowCount: 0, numericStats: {}, preview: [], summary: "Spreadsheet is empty." };
+    }
+    const delimiter = ext === ".tsv" ? "	" : ",";
+    const columns = parseDelimitedLine(lines[0], delimiter);
+    const dataLines = lines.slice(1);
+    const rows = dataLines.map((l) => parseDelimitedLine(l, delimiter));
+    const numericStats = {};
+    for (let colIdx = 0; colIdx < columns.length; colIdx++) {
+      const colName = columns[colIdx] || `col_${colIdx + 1}`;
+      let count = 0;
+      let sum = 0;
+      let min = Number.POSITIVE_INFINITY;
+      let max = Number.NEGATIVE_INFINITY;
+      for (const r of rows) {
+        const val = r[colIdx];
+        if (val === void 0 || val === "") continue;
+        const cleaned = val.replace(/[$,]/g, "");
+        const num = Number(cleaned);
+        if (Number.isFinite(num)) {
+          count += 1;
+          sum += num;
+          if (num < min) min = num;
+          if (num > max) max = num;
+        }
+      }
+      if (count > 0 && count >= Math.ceil(rows.length * 0.5)) {
+        numericStats[colName] = {
+          count,
+          min: Number(min.toFixed(2)),
+          max: Number(max.toFixed(2)),
+          sum: Number(sum.toFixed(2)),
+          avg: Number((sum / count).toFixed(2))
+        };
+      }
+    }
+    const maxPrev = Math.max(1, Math.min(20, Number(options?.previewRows ?? 5)));
+    const preview = rows.slice(0, maxPrev).map((r) => {
+      const obj = {};
+      columns.forEach((c, i) => {
+        obj[c || `col_${i + 1}`] = r[i] ?? "";
+      });
+      return obj;
+    });
+    const statKeys = Object.keys(numericStats);
+    const summary = `Spreadsheet has ${rows.length} rows and ${columns.length} columns (${columns.slice(0, 6).join(", ")})${statKeys.length ? `. Numeric columns analyzed: ${statKeys.join(", ")}.` : "."}`;
+    return {
+      ok: true,
+      path: check.resolved,
+      columns,
+      rowCount: rows.length,
+      numericStats,
+      preview,
+      summary
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+function inspectPdfBasic(filePath, options) {
+  const check = resolveSafeUserPath(filePath, options?.allowedRoots || getDefaultSafeFileRoots());
+  if (!check.ok) return { ok: false, error: check.error };
+  try {
+    const st = fs8.statSync(check.resolved);
+    if (st.size > 12 * 1024 * 1024) {
+      return { ok: false, error: "PDF exceeds 12 MB quick-inspection limit." };
+    }
+    const buf = fs8.readFileSync(check.resolved);
+    const header = buf.subarray(0, 8).toString("latin1");
+    const isValidPdfHeader = header.startsWith("%PDF-");
+    if (!isValidPdfHeader) {
+      return {
+        ok: false,
+        path: check.resolved,
+        isValidPdfHeader: false,
+        error: "File does not start with a valid %PDF- header."
+      };
+    }
+    const latin = buf.toString("latin1");
+    const pageMatches = latin.match(/\/Type\s*\/Page\b/g);
+    const estimatedPages = pageMatches ? pageMatches.length : 1;
+    const titleMatch = latin.match(/\/Title\s*\(([^()]{1,160})\)/);
+    const authorMatch = latin.match(/\/Author\s*\(([^()]{1,120})\)/);
+    const literalStrings = Array.from(latin.matchAll(/\(([^()\\]{4,140})\)\s*Tj/g)).map((m) => m[1].replace(/[^\x20-\x7E]/g, " ").trim()).filter((s) => s.length >= 4);
+    const preview = literalStrings.slice(0, 40).join(" ").slice(0, 1200);
+    const needsOcrOrViewer = preview.length < 40;
+    return {
+      ok: true,
+      path: check.resolved,
+      sizeBytes: st.size,
+      isValidPdfHeader: true,
+      estimatedPages,
+      title: titleMatch ? titleMatch[1].trim() : null,
+      author: authorMatch ? authorMatch[1].trim() : null,
+      extractedTextPreview: preview,
+      needsOcrOrViewer,
+      note: needsOcrOrViewer ? "PDF uses compressed streams or scanned images. Open it in Chrome/Edge/Acrobat and use desktop screenshot + OCR to read full text." : "Extracted readable PDF text snippets and metadata."
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+function planFolderOrganization(folderPath, options) {
+  const check = resolveSafeUserPath(folderPath, options?.allowedRoots || getDefaultSafeFileRoots());
+  if (!check.ok) {
+    return { ok: false, moves: [], byCategory: {}, skipped: [], error: check.error };
+  }
+  try {
+    const st = fs8.statSync(check.resolved);
+    if (!st.isDirectory()) {
+      return { ok: false, moves: [], byCategory: {}, skipped: [], error: "Target path is not a folder." };
+    }
+    const entries = fs8.readdirSync(check.resolved, { withFileTypes: true }).slice(0, 500);
+    const moves = [];
+    const byCategory = {};
+    const skipped = [];
+    for (const ent of entries) {
+      if (!ent.isFile()) continue;
+      if (SENSITIVE_SKIP_RE.test(ent.name)) {
+        skipped.push(ent.name);
+        continue;
+      }
+      const ext = path7.extname(ent.name).toLowerCase();
+      const category = CATEGORY_BY_EXT[ext] || "Other";
+      const from = path7.join(check.resolved, ent.name);
+      const to = path7.join(check.resolved, category, ent.name);
+      moves.push({ from, to, fileName: ent.name, category });
+      byCategory[category] = (byCategory[category] || 0) + 1;
+    }
+    return { ok: true, folder: check.resolved, moves, byCategory, skipped };
+  } catch (err) {
+    return {
+      ok: false,
+      moves: [],
+      byCategory: {},
+      skipped: [],
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+}
+function executeFolderOrganization(folderPath, options) {
+  const plan = planFolderOrganization(folderPath, { allowedRoots: options?.allowedRoots });
+  if (!plan.ok || !plan.folder) {
+    return {
+      ok: false,
+      plannedMoves: [],
+      movedCount: 0,
+      byCategory: {},
+      error: plan.error
+    };
+  }
+  if (plan.moves.length === 0) {
+    return {
+      ok: true,
+      folder: plan.folder,
+      plannedMoves: [],
+      movedCount: 0,
+      byCategory: {},
+      manifestPath: null
+    };
+  }
+  if (options?.approved !== true) {
+    return {
+      ok: false,
+      requiresApproval: true,
+      safetyReason: `Organizing "${plan.folder}" will move ${plan.moves.length} file(s) into category subfolders. Confirm to proceed (a rollback manifest will be saved).`,
+      folder: plan.folder,
+      plannedMoves: plan.moves,
+      movedCount: 0,
+      byCategory: plan.byCategory
+    };
+  }
+  const completed = [];
+  for (const m of plan.moves) {
+    const destDir = path7.dirname(m.to);
+    fs8.mkdirSync(destDir, { recursive: true });
+    let dest = m.to;
+    if (fs8.existsSync(dest)) {
+      const ext = path7.extname(m.fileName);
+      const stem = path7.basename(m.fileName, ext);
+      let n = 1;
+      while (fs8.existsSync(dest) && n < 200) {
+        dest = path7.join(destDir, `${stem}_${n}${ext}`);
+        n += 1;
+      }
+    }
+    fs8.renameSync(m.from, dest);
+    completed.push({ ...m, to: dest });
+  }
+  const manifestPath = path7.join(plan.folder, ".jarvis-organize-manifest.json");
+  fs8.writeFileSync(
+    manifestPath,
+    JSON.stringify({ organizedAt: (/* @__PURE__ */ new Date()).toISOString(), moves: completed }, null, 2),
+    "utf8"
+  );
+  return {
+    ok: true,
+    folder: plan.folder,
+    plannedMoves: completed,
+    movedCount: completed.length,
+    byCategory: plan.byCategory,
+    manifestPath
+  };
+}
+
+// server/desktop/modularToolHub.ts
+var TOOL_SPECS = [
+  {
+    id: "system.diagnose_performance",
+    category: "system",
+    description: "Identify RAM/CPU pressure and top resource-consuming processes.",
+    riskLevel: "safe",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "network.diagnostics",
+    category: "network",
+    description: "Inspect network interfaces, DNS resolution, and HTTPS/443 TCP latency.",
+    riskLevel: "safe",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "files.manage",
+    category: "files",
+    description: "List, find, read, create, copy, move, or trash files inside safe user directories.",
+    riskLevel: "requires_approval",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "files.organize_folder",
+    category: "files",
+    description: "Categorize and organize a folder (dry-run preview; moves require approval + manifest).",
+    riskLevel: "requires_approval",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "files.find_project_folder",
+    category: "files",
+    description: "Find a project folder by name and open it in Windows File Explorer.",
+    riskLevel: "safe",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "documents.read_fast",
+    category: "documents",
+    description: "Read text, markdown, JSON, log, or code files directly with speech-ready summary.",
+    riskLevel: "safe",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "documents.analyze_spreadsheet",
+    category: "documents",
+    description: "Parse CSV/TSV spreadsheets and compute numeric stats (min, max, sum, avg).",
+    riskLevel: "safe",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "documents.inspect_pdf",
+    category: "documents",
+    description: "Validate PDF header, page estimate, metadata, and readable text snippets.",
+    riskLevel: "safe",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "coding.tree",
+    category: "coding",
+    description: "Inspect the project directory structure safely (skips secrets and node_modules).",
+    riskLevel: "safe",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "coding.read_files",
+    category: "coding",
+    description: "Read up to 8 workspace source files within budget.",
+    riskLevel: "safe",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "coding.search",
+    category: "coding",
+    description: "Search workspace source code for symbols, errors, or strings.",
+    riskLevel: "safe",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "coding.check",
+    category: "coding",
+    description: "Run allowlisted npm scripts (test, lint, build).",
+    riskLevel: "safe",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "coding.edit_with_backup",
+    category: "coding",
+    description: "Edit a project file with automatic backup under .backups/coder/ (approval required).",
+    riskLevel: "requires_approval",
+    requiresWindowsElectron: false
+  },
+  {
+    id: "desktop.cleanup_windows",
+    category: "desktop",
+    description: "Minimize or close unnecessary non-critical windows while protecting system/Jarvis windows.",
+    riskLevel: "requires_approval",
+    requiresWindowsElectron: true
+  },
+  {
+    id: "safety.screen_freeze",
+    category: "safety",
+    description: "Activate or release the reversible Electron screen-freeze overlay with safety timeout.",
+    riskLevel: "safe",
+    requiresWindowsElectron: false
+  }
+];
+function listModularTools(category) {
+  const electronReady = isElectronBridgeConnected();
+  return TOOL_SPECS.filter((t) => !category || t.category === category).map((t) => ({
+    ...t,
+    availableNow: !t.requiresWindowsElectron || electronReady
+  }));
+}
+async function executeModularTool(toolId, args = {}, options) {
+  const t0 = Date.now();
+  const approved = options?.approved === true;
+  switch (toolId) {
+    case "system.diagnose_performance": {
+      const data = await diagnosePerformanceCulprits(
+        typeof args.limit === "number" ? args.limit : 8
+      );
+      return { ok: data.ok, toolId, durationMs: Date.now() - t0, data };
+    }
+    case "network.diagnostics": {
+      const data = await runNetworkDiagnostics(
+        typeof args.host === "string" ? args.host : "www.google.com"
+      );
+      return { ok: data.ok, toolId, durationMs: Date.now() - t0, data, error: data.error };
+    }
+    case "files.manage": {
+      const res = executeFileManagerOperation({
+        operation: String(args.operation || ""),
+        targetPath: typeof args.targetPath === "string" ? args.targetPath : void 0,
+        destinationPath: typeof args.destinationPath === "string" ? args.destinationPath : void 0,
+        query: typeof args.query === "string" ? args.query : void 0,
+        content: typeof args.content === "string" ? args.content : void 0,
+        maxDepth: typeof args.maxDepth === "number" ? args.maxDepth : void 0,
+        approved
+      });
+      return {
+        ok: res.ok,
+        toolId,
+        durationMs: Date.now() - t0,
+        requiresApproval: res.requiresApproval,
+        data: res,
+        error: res.error || res.safetyReason
+      };
+    }
+    case "files.organize_folder": {
+      const res = executeFolderOrganization(String(args.folderPath || ""), { approved });
+      return {
+        ok: res.ok,
+        toolId,
+        durationMs: Date.now() - t0,
+        requiresApproval: res.requiresApproval,
+        data: res,
+        error: res.error || res.safetyReason
+      };
+    }
+    case "files.find_project_folder": {
+      const res = await findAndOpenProjectFolder(String(args.query || ""), {
+        open: args.open !== false
+      });
+      return { ok: res.ok, toolId, durationMs: Date.now() - t0, data: res, error: res.error };
+    }
+    case "documents.read_fast": {
+      const res = readDocumentFast(String(args.filePath || ""), {
+        maxChars: typeof args.maxChars === "number" ? args.maxChars : void 0
+      });
+      return { ok: res.ok, toolId, durationMs: Date.now() - t0, data: res, error: res.error };
+    }
+    case "documents.analyze_spreadsheet": {
+      const res = analyzeSpreadsheetCsv(String(args.filePath || ""));
+      return { ok: res.ok, toolId, durationMs: Date.now() - t0, data: res, error: res.error };
+    }
+    case "documents.inspect_pdf": {
+      const res = inspectPdfBasic(String(args.filePath || ""));
+      return { ok: res.ok, toolId, durationMs: Date.now() - t0, data: res, error: res.error };
+    }
+    case "coding.tree": {
+      const data = inspectProjectTree({
+        maxDepth: typeof args.maxDepth === "number" ? args.maxDepth : 3
+      });
+      return { ok: true, toolId, durationMs: Date.now() - t0, data };
+    }
+    case "coding.read_files": {
+      const paths = Array.isArray(args.paths) ? args.paths.map((p) => String(p)) : [];
+      const data = readProjectFiles(paths);
+      return { ok: true, toolId, durationMs: Date.now() - t0, data };
+    }
+    case "coding.search": {
+      const data = searchProjectCode(String(args.query || ""));
+      return { ok: true, toolId, durationMs: Date.now() - t0, data };
+    }
+    case "coding.check": {
+      const res = await runProjectCheck(String(args.kind || "test"));
+      return { ok: res.ok, toolId, durationMs: Date.now() - t0, data: res, error: res.error };
+    }
+    case "coding.edit_with_backup": {
+      const res = editProjectFileWithBackup({
+        filePath: String(args.filePath || ""),
+        content: String(args.content ?? ""),
+        approved
+      });
+      return {
+        ok: res.ok,
+        toolId,
+        durationMs: Date.now() - t0,
+        requiresApproval: res.requiresApproval,
+        data: res,
+        error: res.error || res.safetyReason
+      };
+    }
+    case "desktop.cleanup_windows": {
+      const mode = args.mode === "close" ? "close" : "minimize";
+      const res = await executeCloseUnnecessaryWindows({
+        mode,
+        keepTitles: Array.isArray(args.keepTitles) ? args.keepTitles.map((t) => String(t)) : void 0,
+        approved
+      });
+      return {
+        ok: res.ok,
+        toolId,
+        durationMs: Date.now() - t0,
+        requiresApproval: res.requiresApproval,
+        data: res,
+        error: res.error || res.safetyReason
+      };
+    }
+    case "safety.screen_freeze": {
+      if (args.frozen === void 0) {
+        return { ok: true, toolId, durationMs: Date.now() - t0, data: getScreenFreezeStatus() };
+      }
+      const res = args.frozen ? await freezeScreenState({
+        reason: typeof args.reason === "string" ? args.reason : void 0,
+        timeoutSec: typeof args.timeoutSec === "number" ? args.timeoutSec : void 0
+      }) : await unfreezeScreenState({
+        reason: typeof args.reason === "string" ? args.reason : void 0
+      });
+      return { ok: res.ok, toolId, durationMs: Date.now() - t0, data: res };
+    }
+    default:
+      return {
+        ok: false,
+        toolId,
+        durationMs: Date.now() - t0,
+        error: `Unknown modular tool: ${toolId}`
+      };
+  }
+}
+function buildAutonomousPlan(goal) {
+  const g = String(goal || "").trim();
+  const low = g.toLowerCase();
+  const steps = [
+    { phase: "UNDERSTAND", action: `Parse objective and safety constraints for: "${g.slice(0, 120)}"` }
+  ];
+  const recommendedTools = [];
+  let intent = "general_task";
+  if (/\b(organize|clean up|sort)\b.*\b(downloads|desktop|documents|folder)\b/.test(low)) {
+    intent = "organize_folder";
+    recommendedTools.push("files.organize_folder");
+    steps.push(
+      { phase: "PLAN", action: "Build dry-run categorization plan skipping secrets and existing folders.", toolId: "files.organize_folder" },
+      { phase: "EXECUTE", action: "Request user approval and move files with rollback manifest.", toolId: "files.organize_folder", requiresApproval: true },
+      { phase: "OBSERVE", action: "Confirm moved counts and manifest file creation." },
+      { phase: "VERIFY", action: "Report organized categories honestly." }
+    );
+  } else if (/\b(performance|slow|lag|cpu|ram|memory|culprit|heating|fan)\b/.test(low)) {
+    intent = "performance_diagnosis";
+    recommendedTools.push("system.diagnose_performance");
+    steps.push(
+      { phase: "PLAN", action: "Sample OS memory, CPU load, and top processes." },
+      { phase: "EXECUTE", action: "Run performance culprit diagnostic.", toolId: "system.diagnose_performance" },
+      { phase: "VERIFY", action: "Highlight top resource consumers and offer safe window cleanup if needed." }
+    );
+  } else if (/\b(network|internet|wifi|dns|offline|ping|latency|connection)\b/.test(low)) {
+    intent = "network_diagnostics";
+    recommendedTools.push("network.diagnostics");
+    steps.push(
+      { phase: "PLAN", action: "Inspect network interfaces, DNS lookup, and TCP/443 reachability." },
+      { phase: "EXECUTE", action: "Run non-shell network diagnostics.", toolId: "network.diagnostics" },
+      { phase: "VERIFY", action: "Report connectivity status and measured latency." }
+    );
+  } else if (/\b(project|codebase|error|bug|fix|test|lint|build|vs ?code)\b/.test(low)) {
+    intent = "software_engineering";
+    recommendedTools.push("coding.tree", "coding.search", "coding.read_files", "coding.edit_with_backup", "coding.check");
+    steps.push(
+      { phase: "PLAN", action: "Map project tree and search for relevant modules/errors.", toolId: "coding.tree" },
+      { phase: "EXECUTE", action: "Read target source files and diagnose root cause.", toolId: "coding.read_files" },
+      { phase: "CORRECT", action: "Propose minimal backup-protected edit (approval required).", toolId: "coding.edit_with_backup", requiresApproval: true },
+      { phase: "VERIFY", action: "Run allowlisted test/lint/build check and confirm zero regressions.", toolId: "coding.check" }
+    );
+  } else if (/\b(spreadsheet|csv|tsv|excel|table|columns)\b/.test(low)) {
+    intent = "spreadsheet_analysis";
+    recommendedTools.push("documents.analyze_spreadsheet");
+    steps.push(
+      { phase: "PLAN", action: "Locate spreadsheet within allowed user folders." },
+      { phase: "EXECUTE", action: "Analyze columns, row count, and numeric summary statistics.", toolId: "documents.analyze_spreadsheet" },
+      { phase: "VERIFY", action: "Deliver concise spoken and written summary." }
+    );
+  } else if (/\b(pdf|document|report|summarize|read)\b/.test(low)) {
+    intent = "document_reading";
+    recommendedTools.push("documents.read_fast", "documents.inspect_pdf");
+    steps.push(
+      { phase: "PLAN", action: "Select fast direct reader for text/PDF files before resorting to OCR." },
+      { phase: "EXECUTE", action: "Extract text and speech-ready summary.", toolId: "documents.read_fast" },
+      { phase: "VERIFY", action: "Summarize key points and disclose if OCR/viewer is needed for scans." }
+    );
+  } else if (/\b(research|search|chrome|browser|report)\b/.test(low)) {
+    intent = "browser_research";
+    recommendedTools.push("files.manage");
+    steps.push(
+      { phase: "PLAN", action: "Open browser search, collect verifiable sources, and synthesize findings." },
+      { phase: "EXECUTE", action: "Perform search and draft structured report." },
+      { phase: "OBSERVE", action: "Verify browser page content and saved report path." },
+      { phase: "VERIFY", action: "Confirm report saved cleanly (with approval if writing to disk).", toolId: "files.manage", requiresApproval: true }
+    );
+  } else {
+    steps.push(
+      { phase: "PLAN", action: "Select appropriate modular desktop, file, browser, or AI tool." },
+      { phase: "EXECUTE", action: "Execute step safely through the unified tool hub or desktop agent." },
+      { phase: "OBSERVE", action: "Capture real output or fresh UIA/OCR/Vision observation." },
+      { phase: "VERIFY", action: "Verify outcome and recover cleanly on transient failures." }
+    );
+  }
+  steps.push({ phase: "COMPLETE", action: "Report verified results and any pending approvals honestly." });
+  return { goal: g, intent, steps, recommendedTools };
+}
+
+// server/desktop/voiceControlExecutor.ts
+import os4 from "node:os";
+import path8 from "node:path";
+
+// shared/fastVoiceIntent.ts
+var KNOWN_USER_FOLDERS = {
+  downloads: "Downloads",
+  download: "Downloads",
+  documents: "Documents",
+  document: "Documents",
+  docs: "Documents",
+  desktop: "Desktop",
+  pictures: "Pictures",
+  photos: "Pictures",
+  music: "Music",
+  videos: "Videos"
+};
+var KNOWN_SETTINGS = [
+  { pattern: /\b(wifi|wi fi|wireless)\s+settings?\b/, key: "wifi" },
+  { pattern: /\bbluetooth\s+settings?\b/, key: "bluetooth" },
+  { pattern: /\b(display|screen|brightness)\s+settings?\b/, key: "display" },
+  { pattern: /\b(sound|audio|volume)\s+settings?\b/, key: "sound" },
+  { pattern: /\bnetwork\s+settings?\b/, key: "network" },
+  { pattern: /\b(power|battery)\s+settings?\b/, key: "battery" },
+  { pattern: /\b(windows\s+)?update\s+settings?\b/, key: "update" },
+  { pattern: /\btask\s+manager\b/, key: "taskmgr" },
+  { pattern: /\bcontrol\s+panel\b/, key: "controlpanel" },
+  { pattern: /\b(system|windows|pc)?\s*settings\b/, key: "settings" }
+];
+function cleanUtterance(raw) {
+  return String(raw || "").toLowerCase().replace(/['’]/g, "").replace(/[^a-z0-9\s.+_-]/g, " ").replace(/\s+/g, " ").replace(/^(?:please|can you|could you|would you|go ahead and|just)\s+/, "").trim();
+}
+function parseFastVoiceIntent(rawUtterance) {
+  const s = cleanUtterance(rawUtterance);
+  if (!s || s.length < 3) return null;
+  if (/\b(and then|then |and type |and write |and search |and summarize |and fix |and create |prepare a report)\b/.test(s)) {
+    return null;
+  }
+  if (/\b(mute|mute audio|mute volume|mute sound|silence audio|unmute|unmute volume|unmute audio)\b/.test(s)) {
+    return { kind: "volume_mute", raw: rawUtterance };
+  }
+  if (/\b(volume up|turn up(?: the)? volume|louder|increase volume|raise volume)\b/.test(s)) {
+    return { kind: "volume_up", raw: rawUtterance };
+  }
+  if (/\b(volume down|turn down(?: the)? volume|quieter|lower volume|decrease volume)\b/.test(s)) {
+    return { kind: "volume_down", raw: rawUtterance };
+  }
+  if (/\b(next song|next track|skip song|skip track)\b/.test(s)) {
+    return { kind: "media_next", raw: rawUtterance };
+  }
+  if (/\b(previous song|previous track|last song|prev track)\b/.test(s)) {
+    return { kind: "media_prev", raw: rawUtterance };
+  }
+  if (/\b(play music|pause music|play pause|resume music|pause media|play media|stop music)\b/.test(s)) {
+    return { kind: "media_play_pause", raw: rawUtterance };
+  }
+  if (/\b(show desktop|show my desktop|minimize all|minimize all windows|hide all windows)\b/.test(s)) {
+    return { kind: "show_desktop", raw: rawUtterance };
+  }
+  if (/\b(take a screenshot|capture my screen|screenshot|look at my screen|what is on my screen)\b/.test(s)) {
+    return { kind: "take_screenshot", raw: rawUtterance };
+  }
+  if (/\b(lock my computer|lock my pc|lock windows|lock workstation)\b/.test(s)) {
+    return { kind: "lock_pc", requiresApproval: true, raw: rawUtterance };
+  }
+  if (/\b(check(?: my)?(?: computer| pc)? performance|why is my (?:pc|computer|laptop) slow|system performance|what is using my ram|find performance culprit|check ram|check cpu)\b/.test(s)) {
+    return { kind: "diagnose_performance", raw: rawUtterance };
+  }
+  if (/\b(check(?: my)? internet|check network|test(?: my)? wifi|am i online|network diagnostics|internet connection)\b/.test(s)) {
+    return { kind: "network_diagnostics", raw: rawUtterance };
+  }
+  if (/\bminimize\s+(?:all\s+)?unnecessary\s+windows\b/.test(s)) {
+    return { kind: "cleanup_windows", mode: "minimize", raw: rawUtterance };
+  }
+  if (/\bclose\s+(?:all\s+)?unnecessary\s+windows\b/.test(s)) {
+    return { kind: "cleanup_windows", mode: "close", requiresApproval: true, raw: rawUtterance };
+  }
+  const searchMatch = s.match(
+    /^(?:search|google|look up|find online)(?:\s+(?:on\s+)?(?:chrome|edge|browser|google))?\s+(?:for\s+|about\s+)?(.+)$/
+  );
+  if (searchMatch && searchMatch[1].trim().length >= 2) {
+    return {
+      kind: "browser_search",
+      query: searchMatch[1].trim(),
+      raw: rawUtterance
+    };
+  }
+  for (const item of KNOWN_SETTINGS) {
+    if (/^(?:open|launch|show|go to)\s+/.test(s) && item.pattern.test(s)) {
+      return { kind: "open_setting", target: item.key, raw: rawUtterance };
+    }
+  }
+  const projMatch = s.match(
+    /^(?:find|locate|open)\s+(?:my\s+)?project(?:\s+folder)?\s+(.+)$/
+  );
+  if (projMatch && projMatch[1].trim().length >= 2) {
+    return {
+      kind: "find_project_folder",
+      query: projMatch[1].trim(),
+      raw: rawUtterance
+    };
+  }
+  const folderMatch = s.match(
+    /^(?:open|show)\s+(?:my\s+)?(downloads?|documents?|docs|desktop|pictures|photos|music|videos?)(?:\s+folder)?$/
+  );
+  if (folderMatch) {
+    const mapped = KNOWN_USER_FOLDERS[folderMatch[1]];
+    if (mapped) {
+      return { kind: "open_user_folder", target: mapped, raw: rawUtterance };
+    }
+  }
+  const switchMatch = s.match(/^(?:switch to|focus|bring up|show me)\s+(.+)$/);
+  if (switchMatch && switchMatch[1].trim().length >= 2) {
+    return { kind: "switch_window", target: switchMatch[1].trim(), raw: rawUtterance };
+  }
+  const closeMatch = s.match(/^(?:close|quit|exit)\s+(.+)$/);
+  if (closeMatch && closeMatch[1].trim().length >= 2) {
+    return {
+      kind: "close_app",
+      target: closeMatch[1].trim(),
+      requiresApproval: true,
+      raw: rawUtterance
+    };
+  }
+  const openMatch = s.match(/^(?:open|launch|start|run)\s+(.+)$/);
+  if (openMatch && openMatch[1].trim().length >= 2 && openMatch[1].trim().length <= 60) {
+    const target = openMatch[1].trim();
+    if (/^(this|that|it|the file|this document|my project)$/.test(target)) {
+      return null;
+    }
+    return { kind: "open_app", target, raw: rawUtterance };
+  }
+  return null;
+}
+
+// server/desktop/voiceControlExecutor.ts
+var ALLOWLISTED_SETTINGS_TARGETS = {
+  wifi: { target: "ms-settings:network-wifi", label: "Wi-Fi settings" },
+  bluetooth: { target: "ms-settings:bluetooth", label: "Bluetooth settings" },
+  display: { target: "ms-settings:display", label: "Display settings" },
+  sound: { target: "ms-settings:sound", label: "Sound settings" },
+  network: { target: "ms-settings:network-status", label: "Network settings" },
+  battery: { target: "ms-settings:powersleep", label: "Power and battery settings" },
+  update: { target: "ms-settings:windowsupdate", label: "Windows Update settings" },
+  settings: { target: "ms-settings:", label: "Windows Settings" },
+  taskmgr: { target: "taskmgr.exe", label: "Task Manager" },
+  controlpanel: { target: "control.exe", label: "Control Panel" }
+};
+var ALLOWLISTED_USER_FOLDERS = /* @__PURE__ */ new Set([
+  "Downloads",
+  "Documents",
+  "Desktop",
+  "Pictures",
+  "Music",
+  "Videos"
+]);
+async function executeFastVoiceCommand(utterance, options) {
+  const t0 = Date.now();
+  const intent = parseFastVoiceIntent(utterance);
+  if (!intent) {
+    return {
+      matched: false,
+      handled: false,
+      ok: false,
+      spokenReply: "",
+      durationMs: Date.now() - t0
+    };
+  }
+  const approved = options?.approved === true;
+  const connected = isElectronBridgeConnected();
+  if (intent.requiresApproval && !approved) {
+    const label = intent.kind === "close_app" ? `closing ${intent.target}` : intent.kind === "cleanup_windows" ? "closing all unnecessary windows" : "locking your Windows PC";
+    return {
+      matched: true,
+      handled: true,
+      ok: false,
+      requiresApproval: true,
+      intent,
+      spokenReply: `Please confirm before ${label}.`,
+      durationMs: Date.now() - t0
+    };
+  }
+  try {
+    switch (intent.kind) {
+      case "diagnose_performance": {
+        const diag = await diagnosePerformanceCulprits(5);
+        return {
+          matched: true,
+          handled: true,
+          ok: true,
+          intent,
+          spokenReply: diag.summary,
+          durationMs: Date.now() - t0,
+          data: diag
+        };
+      }
+      case "network_diagnostics": {
+        const netRes = await runNetworkDiagnostics("www.google.com");
+        return {
+          matched: true,
+          handled: true,
+          ok: netRes.ok,
+          intent,
+          spokenReply: netRes.summary,
+          durationMs: Date.now() - t0,
+          data: netRes
+        };
+      }
+      case "find_project_folder": {
+        const res = await findAndOpenProjectFolder(intent.query || "", { open: true });
+        return {
+          matched: true,
+          handled: true,
+          ok: res.ok,
+          intent,
+          spokenReply: res.note,
+          durationMs: Date.now() - t0,
+          data: res
+        };
+      }
+      case "volume_up":
+      case "volume_down":
+      case "volume_mute":
+      case "media_play_pause":
+      case "media_next":
+      case "media_prev": {
+        if (!connected) {
+          return {
+            matched: true,
+            handled: true,
+            ok: false,
+            intent,
+            spokenReply: "Connect the Windows desktop app to control system volume and media.",
+            durationMs: Date.now() - t0,
+            error: "Electron bridge not connected."
+          };
+        }
+        const keyMap = {
+          volume_up: "volume_up",
+          volume_down: "volume_down",
+          volume_mute: "volume_mute",
+          media_play_pause: "media_play_pause",
+          media_next: "media_next_track",
+          media_prev: "media_prev_track"
+        };
+        const reps = intent.kind === "volume_up" || intent.kind === "volume_down" ? 3 : 1;
+        for (let i = 0; i < reps; i++) {
+          await electronBridgeClient.keyboardAction({
+            action: "press_key",
+            key: keyMap[intent.kind]
+          });
+        }
+        const replyMap = {
+          volume_up: "Volume turned up.",
+          volume_down: "Volume turned down.",
+          volume_mute: "Audio mute toggled.",
+          media_play_pause: "Media playback toggled.",
+          media_next: "Skipped to next track.",
+          media_prev: "Returned to previous track."
+        };
+        return {
+          matched: true,
+          handled: true,
+          ok: true,
+          intent,
+          spokenReply: replyMap[intent.kind],
+          durationMs: Date.now() - t0
+        };
+      }
+      case "show_desktop": {
+        if (!connected) {
+          return {
+            matched: true,
+            handled: true,
+            ok: false,
+            intent,
+            spokenReply: "Connect the Windows desktop app to minimize all windows.",
+            durationMs: Date.now() - t0
+          };
+        }
+        await electronBridgeClient.keyboardAction({
+          action: "hotkey",
+          keys: ["win", "d"]
+        });
+        return {
+          matched: true,
+          handled: true,
+          ok: true,
+          intent,
+          spokenReply: "Showing desktop.",
+          durationMs: Date.now() - t0
+        };
+      }
+      case "open_setting": {
+        const entry = ALLOWLISTED_SETTINGS_TARGETS[intent.target || "settings"];
+        if (!entry) {
+          return {
+            matched: true,
+            handled: true,
+            ok: false,
+            intent,
+            spokenReply: "That Windows setting is not in the safe shortcut list.",
+            durationMs: Date.now() - t0
+          };
+        }
+        if (!connected) {
+          return {
+            matched: true,
+            handled: true,
+            ok: false,
+            intent,
+            spokenReply: `Connect the Windows desktop app to open ${entry.label}.`,
+            durationMs: Date.now() - t0
+          };
+        }
+        await electronBridgeClient.appControl({
+          action: "launch_app",
+          target: entry.target
+        });
+        return {
+          matched: true,
+          handled: true,
+          ok: true,
+          intent,
+          spokenReply: `Opening ${entry.label}.`,
+          durationMs: Date.now() - t0
+        };
+      }
+      case "open_user_folder": {
+        const folderName = intent.target || "";
+        if (!ALLOWLISTED_USER_FOLDERS.has(folderName)) {
+          return {
+            matched: true,
+            handled: true,
+            ok: false,
+            intent,
+            spokenReply: "That folder is not recognized.",
+            durationMs: Date.now() - t0
+          };
+        }
+        const fullPath = path8.join(os4.homedir(), folderName);
+        if (!connected) {
+          return {
+            matched: true,
+            handled: true,
+            ok: false,
+            intent,
+            spokenReply: `Your ${folderName} folder is at ${fullPath}. Connect the Windows desktop app to open File Explorer.`,
+            durationMs: Date.now() - t0,
+            data: { path: fullPath }
+          };
+        }
+        await electronBridgeClient.appControl({
+          action: "launch_app",
+          target: fullPath
+        });
+        return {
+          matched: true,
+          handled: true,
+          ok: true,
+          intent,
+          spokenReply: `Opening your ${folderName} folder.`,
+          durationMs: Date.now() - t0,
+          data: { path: fullPath }
+        };
+      }
+      case "open_app": {
+        const target = intent.target || "";
+        if (!connected) {
+          return {
+            matched: true,
+            handled: true,
+            ok: false,
+            intent,
+            spokenReply: `Connect the Windows desktop app to launch ${target} on your PC.`,
+            durationMs: Date.now() - t0
+          };
+        }
+        const launch = await smartLaunchAnyInstalledApp(options?.ai || null, target);
+        return {
+          matched: true,
+          handled: true,
+          ok: launch.ok,
+          intent,
+          spokenReply: launch.ok ? `Opened ${target}.` : `I could not launch ${target}: ${launch.error || "app not found"}.`,
+          durationMs: Date.now() - t0,
+          data: launch,
+          error: launch.error
+        };
+      }
+      case "switch_window": {
+        const target = intent.target || "";
+        if (!connected) {
+          return {
+            matched: true,
+            handled: true,
+            ok: false,
+            intent,
+            spokenReply: `Connect the Windows desktop app to switch to ${target}.`,
+            durationMs: Date.now() - t0
+          };
+        }
+        await electronBridgeClient.appControl({
+          action: "focus_window",
+          target
+        });
+        return {
+          matched: true,
+          handled: true,
+          ok: true,
+          intent,
+          spokenReply: `Switched to ${target}.`,
+          durationMs: Date.now() - t0
+        };
+      }
+      case "close_app": {
+        const target = intent.target || "";
+        if (!connected) {
+          return {
+            matched: true,
+            handled: true,
+            ok: false,
+            intent,
+            spokenReply: `Connect the Windows desktop app to close ${target}.`,
+            durationMs: Date.now() - t0
+          };
+        }
+        await electronBridgeClient.appControl({
+          action: "close_window",
+          target
+        });
+        return {
+          matched: true,
+          handled: true,
+          ok: true,
+          intent,
+          spokenReply: `Closed ${target}.`,
+          durationMs: Date.now() - t0
+        };
+      }
+      case "browser_search": {
+        const query = intent.query || "";
+        const res = await searchInBrowser(options?.ai || null, {
+          query,
+          browserName: "Google Chrome",
+          engine: "google"
+        });
+        return {
+          matched: true,
+          handled: true,
+          ok: res.ok,
+          intent,
+          spokenReply: res.ok ? `Searching Chrome for ${query}.` : res.error || "Connect the Windows desktop app to search Chrome.",
+          durationMs: Date.now() - t0,
+          data: res,
+          error: res.error
+        };
+      }
+      case "cleanup_windows": {
+        const res = await executeCloseUnnecessaryWindows({
+          mode: intent.mode || "minimize",
+          approved
+        });
+        return {
+          matched: true,
+          handled: true,
+          ok: res.ok,
+          requiresApproval: res.requiresApproval,
+          intent,
+          spokenReply: res.requiresApproval ? res.safetyReason || "Please approve closing windows first." : res.ok ? `${res.actedTitles.length} window(s) ${intent.mode === "close" ? "closed" : "minimized"}.` : res.error || "Window cleanup unavailable.",
+          durationMs: Date.now() - t0,
+          data: res
+        };
+      }
+      case "take_screenshot": {
+        if (!connected) {
+          return {
+            matched: true,
+            handled: true,
+            ok: false,
+            intent,
+            spokenReply: "Connect the Windows desktop app or share your screen so I can see it.",
+            durationMs: Date.now() - t0
+          };
+        }
+        const snap = await observeDesktop(options?.ai || null, {
+          objective: "User requested live screen inspection by voice",
+          runOcr: true,
+          runVision: false
+        });
+        const winTitle = snap.activeWindow?.title || "desktop";
+        const snippet = snap.ocrTextSummary ? snap.ocrTextSummary.slice(0, 180) : "";
+        return {
+          matched: true,
+          handled: true,
+          ok: true,
+          intent,
+          spokenReply: snippet ? `Active window is ${winTitle}. On screen I see: ${snippet}` : `Captured ${winTitle}.`,
+          durationMs: Date.now() - t0,
+          data: {
+            activeWindow: snap.activeWindow,
+            windowsCount: snap.windows.length,
+            elementsCount: snap.elements.length
+          }
+        };
+      }
+      case "lock_pc": {
+        if (!connected) {
+          return {
+            matched: true,
+            handled: true,
+            ok: false,
+            intent,
+            spokenReply: "Connect the Windows desktop app to lock your PC.",
+            durationMs: Date.now() - t0
+          };
+        }
+        await electronBridgeClient.runPowerShell("rundll32.exe user32.dll,LockWorkStation", 4e3);
+        return {
+          matched: true,
+          handled: true,
+          ok: true,
+          intent,
+          spokenReply: "Windows locked.",
+          durationMs: Date.now() - t0
+        };
+      }
+      default:
+        return {
+          matched: false,
+          handled: false,
+          ok: false,
+          spokenReply: "",
+          durationMs: Date.now() - t0
+        };
+    }
+  } catch (err) {
+    return {
+      matched: true,
+      handled: true,
+      ok: false,
+      intent,
+      spokenReply: err instanceof Error ? err.message : "Unable to execute voice command.",
+      durationMs: Date.now() - t0,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
+}
+
 // server/httpHardening.ts
 function securityHeadersMiddleware(_req, res, next) {
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -9136,7 +10476,7 @@ function describeApprovalForSpeech(summary) {
 
 // server.ts
 var __filename2 = fileURLToPath2(import.meta.url);
-var __dirname2 = path7.dirname(__filename2);
+var __dirname2 = path9.dirname(__filename2);
 process.on("unhandledRejection", (reason) => {
   console.error("Handled unhandledRejection in server:", reason);
 });
@@ -9602,8 +10942,111 @@ var liveFindProjectFolderDecl = {
   ...findProjectFolderDecl,
   behavior: Behavior.NON_BLOCKING
 };
+var diagnosePerformanceDecl = {
+  name: "diagnose_performance",
+  description: "Find applications causing high CPU or RAM usage, inspect system memory headroom, and return a concise performance diagnosis.",
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      limit: { type: Type5.NUMBER, description: "Number of top processes to return (3-20, default 8)." }
+    }
+  }
+};
+var networkDiagnosticsDecl = {
+  name: "network_diagnostics",
+  description: "Run safe non-shell network diagnostics (local interfaces, DNS lookup, HTTPS/443 TCP latency probe).",
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      host: { type: Type5.STRING, description: "Hostname to test (default www.google.com)." }
+    }
+  }
+};
+var organizeFolderDecl = {
+  name: "organize_folder",
+  description: "Build a safe categorization plan to organize files inside a user folder (Documents, Images, Videos, Code, Archives, etc.). Always requires explicit user approval before moving any files.",
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      folderPath: { type: Type5.STRING, description: "Target folder path inside allowed user directories." }
+    },
+    required: ["folderPath"]
+  }
+};
+var analyzeSpreadsheetDecl = {
+  name: "analyze_spreadsheet",
+  description: "Analyze a CSV or TSV spreadsheet inside allowed user directories, returning columns, row count, numeric stats (min, max, sum, avg), and preview rows.",
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      filePath: { type: Type5.STRING, description: "Path to the .csv or .tsv file." }
+    },
+    required: ["filePath"]
+  }
+};
+var inspectPdfDecl = {
+  name: "inspect_pdf",
+  description: "Inspect a PDF document inside allowed user directories for validity, page estimate, metadata, and readable text snippets (flags scanned PDFs that need OCR/viewer).",
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      filePath: { type: Type5.STRING, description: "Path to the .pdf file." }
+    },
+    required: ["filePath"]
+  }
+};
+var planAutonomousTaskDecl = {
+  name: "plan_autonomous_task",
+  description: "Break a complex user goal into a structured UNDERSTAND -> PLAN -> EXECUTE -> OBSERVE -> VERIFY -> CORRECT -> COMPLETE execution plan with recommended modular tools.",
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      goal: { type: Type5.STRING, description: "The user objective to plan." }
+    },
+    required: ["goal"]
+  }
+};
 var liveCleanupWindowsDecl = {
   ...cleanupWindowsDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var liveDiagnosePerformanceDecl = {
+  ...diagnosePerformanceDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var liveNetworkDiagnosticsDecl = {
+  ...networkDiagnosticsDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var liveOrganizeFolderDecl = {
+  ...organizeFolderDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var liveAnalyzeSpreadsheetDecl = {
+  ...analyzeSpreadsheetDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var liveInspectPdfDecl = {
+  ...inspectPdfDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var voicePcCommandDecl = {
+  name: "voice_pc_command",
+  description: "Execute an ordinary spoken Windows PC command instantly (open/switch app, browser search, volume/media controls, show desktop, open Windows Settings/Task Manager, open user folders, find project folder, performance check, network check, screenshot). Destructive or sensitive actions (close app, close windows, lock PC) always require explicit user approval.",
+  parameters: {
+    type: Type5.OBJECT,
+    properties: {
+      command: { type: Type5.STRING, description: "Natural voice command text to execute." }
+    },
+    required: ["command"]
+  }
+};
+var livePlanAutonomousTaskDecl = {
+  ...planAutonomousTaskDecl,
+  behavior: Behavior.NON_BLOCKING
+};
+var liveVoicePcCommandDecl = {
+  ...voicePcCommandDecl,
   behavior: Behavior.NON_BLOCKING
 };
 async function executeSandboxedTool(code, args, skillName) {
@@ -9852,9 +11295,10 @@ function buildSystemInstruction(ctx) {
     "- When the user asks you to build, engineer, or create a new skill or reusable tool you do not yet have, call `auto_forge_skill` to run Stages 1-4 (understand, inspect, research, and draft a complete implementation plan) and present the plan to the user for permission at the Stage 5 Approval Gate. NEVER claim a skill is installed before the user approves the plan.",
     "- When the user asks for a countdown or focus timer, call `manage_timer`.",
     "- You have a full-body physical 3D humanoid robot body in the studio bay. When the user asks you to move, walk, run, turn, come closer, wave, sit, stand, kneel, point, or look around, call `control_robot` with the matching command.",
-    "- You can inspect the user desktop (`desktop_observe`), launch Windows apps strictly via visible Windows Start/Search GUI tools (`gui_launch_app` & `gui_tool_registry`), and execute autonomous multi-step workflows (`desktop_control`) with safety approval gates. Never use hidden Start-Process shortcuts, and never claim an app opened unless verified.",
-    `- The user can operate hands-free by speaking "approve", "approve all safe", "deny", "pause task", "resume task", "emergency stop", or "go to sleep". Safety approvals are enforced directly from the user's voice transcript\u2014never claim a risky action is approved until the user confirms it.`,
-    "- Keep responses sharp, grounded, natural, and free of filler pleasantries."
+    "- You can operate the user's Windows PC end-to-end by voice using the fastest matching tool: `voice_pc_command` (apps, volume/media, settings, folders, show desktop, quick checks), `smart_launch_app` (any installed Windows app), `write_in_app`, `search_in_browser`, `run_powershell` (approval-gated for mutations), `manage_files`, `organize_folder` (approval-gated), `read_document_fast`, `analyze_spreadsheet`, `inspect_pdf`, `find_project_folder`, `project_coder` (backup-first, approval-gated edits), `cleanup_windows`, `diagnose_performance`, `network_diagnostics`, `screen_freeze`, `desktop_observe`, `desktop_control`, and `plan_autonomous_task`.",
+    "- Execute actions autonomously with verification (`UNDERSTAND -> PLAN -> EXECUTE -> OBSERVE -> VERIFY -> RECOVER`) instead of merely telling the user which buttons to click. Never claim an action succeeded on Windows unless the tool confirmed it, and never bypass approval gates or Windows security prompts.",
+    `- The user can operate hands-free by speaking "approve", "approve all safe", "deny", "pause task", "resume task", "freeze screen", "unfreeze screen", "emergency stop", or "go to sleep". Safety approvals are enforced directly from the user's voice transcript\u2014never claim a risky action is approved until the user confirms it.`,
+    "- Keep spoken replies crisp, natural, concise (1-2 sentences when confirming actions), and free of filler pleasantries."
   ].join("\n");
 }
 async function generateChatWithFallback(req) {
@@ -10014,6 +11458,13 @@ async function startServer() {
             readDocumentFastDecl,
             findProjectFolderDecl,
             cleanupWindowsDecl,
+            diagnosePerformanceDecl,
+            networkDiagnosticsDecl,
+            organizeFolderDecl,
+            analyzeSpreadsheetDecl,
+            inspectPdfDecl,
+            planAutonomousTaskDecl,
+            voicePcCommandDecl,
             ...dynamicDeclarations
           ]
         }
@@ -10591,6 +12042,141 @@ async function startServer() {
                 }
               };
             }
+            if (callName === "diagnose_performance") {
+              const result = await diagnosePerformanceCulprits(
+                typeof args.limit === "number" ? args.limit : 8
+              );
+              executionSteps.push({
+                step: stepIndex,
+                kind: "diagnose_performance",
+                title: `Performance Diagnosis (${result.durationMs}ms)`,
+                status: "completed",
+                detail: result.summary,
+                output: result
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result
+                }
+              };
+            }
+            if (callName === "network_diagnostics") {
+              const result = await runNetworkDiagnostics(
+                typeof args.host === "string" ? args.host : "www.google.com"
+              );
+              executionSteps.push({
+                step: stepIndex,
+                kind: "network_diagnostics",
+                title: "Network Diagnostics",
+                status: result.ok ? "completed" : "error",
+                detail: result.summary,
+                output: result
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result
+                }
+              };
+            }
+            if (callName === "organize_folder") {
+              const result = executeFolderOrganization(String(args.folderPath || ""), {
+                approved: false
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: "organize_folder",
+                title: "Folder Organization Plan",
+                status: result.ok ? "completed" : result.requiresApproval ? "awaiting_approval" : "error",
+                detail: result.requiresApproval ? result.safetyReason || "Approval required before moving files." : result.ok ? "Folder already organized or empty." : result.error || "Could not plan folder organization.",
+                output: result
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result
+                }
+              };
+            }
+            if (callName === "analyze_spreadsheet") {
+              const result = analyzeSpreadsheetCsv(String(args.filePath || ""));
+              executionSteps.push({
+                step: stepIndex,
+                kind: "analyze_spreadsheet",
+                title: "Analyze Spreadsheet",
+                status: result.ok ? "completed" : "error",
+                detail: result.summary || result.error || "Spreadsheet analysis complete.",
+                output: result
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result
+                }
+              };
+            }
+            if (callName === "inspect_pdf") {
+              const result = inspectPdfBasic(String(args.filePath || ""));
+              executionSteps.push({
+                step: stepIndex,
+                kind: "inspect_pdf",
+                title: "Inspect PDF Document",
+                status: result.ok ? "completed" : "error",
+                detail: result.note || result.error || "PDF inspection complete.",
+                output: result
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result
+                }
+              };
+            }
+            if (callName === "plan_autonomous_task") {
+              const plan = buildAutonomousPlan(String(args.goal || ""));
+              executionSteps.push({
+                step: stepIndex,
+                kind: "plan_autonomous_task",
+                title: `Autonomous Plan (${plan.intent})`,
+                status: "completed",
+                detail: `${plan.steps.length} phases \xB7 tools: ${plan.recommendedTools.join(", ") || "adaptive"}`,
+                output: plan
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: plan
+                }
+              };
+            }
+            if (callName === "voice_pc_command") {
+              const result = await executeFastVoiceCommand(String(args.command || ""), {
+                ai,
+                approved: false
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: "voice_pc_command",
+                title: `Voice PC Command (${result.durationMs}ms)`,
+                status: result.ok ? "completed" : result.requiresApproval ? "awaiting_approval" : "error",
+                detail: result.spokenReply || result.error || "No matching fast command.",
+                output: result
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result
+                }
+              };
+            }
             if (callName === "auto_forge_skill") {
               const goal = String(args.goal || "").trim();
               if (goal) {
@@ -10766,6 +12352,9 @@ async function startServer() {
       });
     }
   });
+  const ttsShortCache = /* @__PURE__ */ new Map();
+  const MAX_TTS_CACHE = 48;
+  const MAX_TTS_CACHE_CHARS = 140;
   app.post("/api/tts", async (req, res) => {
     try {
       if (!process.env.GEMINI_API_KEY || !ttsAi) {
@@ -10777,6 +12366,17 @@ async function startServer() {
       }
       const allowedVoices = /* @__PURE__ */ new Set(["Charon", "Fenrir", "Puck", "Kore", "Zephyr"]);
       const selectedVoice = typeof voiceName === "string" && allowedVoices.has(voiceName) ? voiceName : "Charon";
+      const trimmed = text.trim();
+      const cacheEligible = trimmed.length <= MAX_TTS_CACHE_CHARS;
+      const cacheKey = cacheEligible ? `${selectedVoice}::${style || ""}::${trimmed}` : "";
+      if (cacheEligible) {
+        const hit = ttsShortCache.get(cacheKey);
+        if (hit) {
+          ttsShortCache.delete(cacheKey);
+          ttsShortCache.set(cacheKey, hit);
+          return res.json({ audioBase64: hit, mimeType: "audio/wav", cached: true });
+        }
+      }
       const response = await ttsAi.models.generateContent({
         model: "gemini-3.8-flash-lite-tts",
         contents: [
@@ -10784,7 +12384,7 @@ async function startServer() {
             role: "user",
             parts: [
               {
-                text: text.slice(0, 2400),
+                text: trimmed.slice(0, 2400),
                 speechMetadata: {
                   style: style || "Calm, articulate, composed personal AI butler"
                 }
@@ -10805,9 +12405,17 @@ async function startServer() {
       if (!base64Audio) {
         return res.status(502).json({ error: "No audio returned from speech model." });
       }
+      if (cacheEligible) {
+        if (ttsShortCache.size >= MAX_TTS_CACHE) {
+          const oldest = ttsShortCache.keys().next().value;
+          if (oldest) ttsShortCache.delete(oldest);
+        }
+        ttsShortCache.set(cacheKey, base64Audio);
+      }
       return res.json({
         audioBase64: base64Audio,
-        mimeType: "audio/wav"
+        mimeType: "audio/wav",
+        cached: false
       });
     } catch (err) {
       const msg = sanitizeErrorMessage(err instanceof Error ? err.message : "TTS generation failed.");
@@ -11517,6 +13125,83 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
     }
     return res.status(result.ok ? 200 : 400).json(result);
   });
+  app.get("/api/tools/catalog", (req, res) => {
+    const category = typeof req.query.category === "string" ? req.query.category : void 0;
+    return res.json({ ok: true, tools: listModularTools(category) });
+  });
+  app.post("/api/tools/plan", (req, res) => {
+    const body = req.body || {};
+    if (!body.goal || !String(body.goal).trim()) {
+      return res.status(400).json({ ok: false, error: "goal is required." });
+    }
+    return res.json({ ok: true, plan: buildAutonomousPlan(String(body.goal)) });
+  });
+  app.post("/api/tools/execute", async (req, res) => {
+    const body = req.body || {};
+    if (!body.toolId) {
+      return res.status(400).json({ ok: false, error: "toolId is required." });
+    }
+    const result = await executeModularTool(String(body.toolId), body.args || {}, {
+      approved: body.approved === true
+    });
+    if (result.requiresApproval) {
+      return res.status(403).json(result);
+    }
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+  app.get("/api/system/diagnose", async (req, res) => {
+    const limit = typeof req.query.limit === "string" ? Number(req.query.limit) : 8;
+    const diagnosis = await diagnosePerformanceCulprits(limit);
+    return res.json(diagnosis);
+  });
+  app.post("/api/system/network-diagnostics", async (req, res) => {
+    const body = req.body || {};
+    const result = await runNetworkDiagnostics(body.host || "www.google.com");
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+  app.post("/api/desktop/files/organize", (req, res) => {
+    const body = req.body || {};
+    if (!body.folderPath) {
+      return res.status(400).json({ ok: false, error: "folderPath is required." });
+    }
+    const result = executeFolderOrganization(String(body.folderPath), {
+      approved: body.approved === true
+    });
+    if (result.requiresApproval) {
+      return res.status(403).json(result);
+    }
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+  app.post("/api/desktop/document/spreadsheet", (req, res) => {
+    const body = req.body || {};
+    if (!body.filePath) {
+      return res.status(400).json({ ok: false, error: "filePath is required." });
+    }
+    const result = analyzeSpreadsheetCsv(String(body.filePath), { previewRows: body.previewRows });
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+  app.post("/api/desktop/document/pdf", (req, res) => {
+    const body = req.body || {};
+    if (!body.filePath) {
+      return res.status(400).json({ ok: false, error: "filePath is required." });
+    }
+    const result = inspectPdfBasic(String(body.filePath));
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+  app.post("/api/desktop/voice-command", async (req, res) => {
+    const body = req.body || {};
+    if (!body.command || !String(body.command).trim()) {
+      return res.status(400).json({ ok: false, error: "command is required." });
+    }
+    const result = await executeFastVoiceCommand(String(body.command), {
+      ai,
+      approved: body.approved === true
+    });
+    if (result.requiresApproval) {
+      return res.status(403).json(result);
+    }
+    return res.status(result.matched ? 200 : 200).json(result);
+  });
   app.get("/api/proactive/status", async (_req, res) => {
     try {
       const telemetry = await collectPcTelemetry();
@@ -11834,16 +13519,20 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path7.resolve(__dirname2, "dist");
-    if (fs8.existsSync(distPath)) {
+    const distPath = path9.resolve(__dirname2, "dist");
+    if (fs9.existsSync(distPath)) {
       app.use(express.static(distPath));
       app.get("*", (_req, res) => {
-        res.sendFile(path7.join(distPath, "index.html"));
+        res.sendFile(path9.join(distPath, "index.html"));
       });
     }
   }
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 4 * 1024 * 1024,
+    perMessageDeflate: false
+  });
   wss.on("error", (err) => {
     console.error("Live WebSocketServer error:", err);
   });
@@ -12107,6 +13796,13 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
                 liveReadDocumentFastDecl,
                 liveFindProjectFolderDecl,
                 liveCleanupWindowsDecl,
+                liveDiagnosePerformanceDecl,
+                liveNetworkDiagnosticsDecl,
+                liveOrganizeFolderDecl,
+                liveAnalyzeSpreadsheetDecl,
+                liveInspectPdfDecl,
+                livePlanAutonomousTaskDecl,
+                liveVoicePcCommandDecl,
                 ...liveDynamicDecls
               ]
             }
@@ -12118,6 +13814,14 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
               speechConfig: {
                 voiceConfig: {
                   prebuiltVoiceConfig: { voiceName }
+                }
+              },
+              realtimeInputConfig: {
+                automaticActivityDetection: {
+                  startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+                  endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
+                  prefixPaddingMs: 80,
+                  silenceDurationMs: 260
                 }
               },
               inputAudioTranscription: {},
@@ -12612,6 +14316,106 @@ ${JSON.stringify(metrics || {}, null, 2)}`,
                     const result = await executeCloseUnnecessaryWindows({
                       mode,
                       keepTitles,
+                      approved: false
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result
+                        }
+                      ]
+                    });
+                    continue;
+                  }
+                  if (callName === "diagnose_performance") {
+                    const result = await diagnosePerformanceCulprits(
+                      typeof callArgs.limit === "number" ? callArgs.limit : 8
+                    );
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result
+                        }
+                      ]
+                    });
+                    continue;
+                  }
+                  if (callName === "network_diagnostics") {
+                    const result = await runNetworkDiagnostics(
+                      typeof callArgs.host === "string" ? callArgs.host : "www.google.com"
+                    );
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result
+                        }
+                      ]
+                    });
+                    continue;
+                  }
+                  if (callName === "organize_folder") {
+                    const result = executeFolderOrganization(String(callArgs.folderPath || ""), {
+                      approved: false
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result
+                        }
+                      ]
+                    });
+                    continue;
+                  }
+                  if (callName === "analyze_spreadsheet") {
+                    const result = analyzeSpreadsheetCsv(String(callArgs.filePath || ""));
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result
+                        }
+                      ]
+                    });
+                    continue;
+                  }
+                  if (callName === "inspect_pdf") {
+                    const result = inspectPdfBasic(String(callArgs.filePath || ""));
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result
+                        }
+                      ]
+                    });
+                    continue;
+                  }
+                  if (callName === "plan_autonomous_task") {
+                    const plan = buildAutonomousPlan(String(callArgs.goal || ""));
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: plan
+                        }
+                      ]
+                    });
+                    continue;
+                  }
+                  if (callName === "voice_pc_command") {
+                    const result = await executeFastVoiceCommand(String(callArgs.command || ""), {
+                      ai,
                       approved: false
                     });
                     liveSession?.sendToolResponse({

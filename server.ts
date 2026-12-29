@@ -9,11 +9,13 @@ import { WebSocketServer, WebSocket } from 'ws';
 import {
   Behavior,
   Content,
+  EndSensitivity,
   FunctionDeclaration,
   GoogleGenAI,
   LiveServerMessage,
   Modality,
   Part,
+  StartSensitivity,
   Type,
 } from '@google/genai';
 import {
@@ -116,6 +118,20 @@ import {
   findAndOpenProjectFolder,
   readDocumentFast,
 } from './server/desktop/voicePcActions';
+import {
+  analyzeSpreadsheetCsv,
+  diagnosePerformanceCulprits,
+  executeFolderOrganization,
+  inspectPdfBasic,
+  runNetworkDiagnostics,
+} from './server/desktop/systemOps';
+import {
+  buildAutonomousPlan,
+  executeModularTool,
+  listModularTools,
+  ModularToolCategory,
+} from './server/desktop/modularToolHub';
+import { executeFastVoiceCommand } from './server/desktop/voiceControlExecutor';
 import {
   apiNotFoundHandler,
   jsonSyntaxErrorHandler,
@@ -670,8 +686,125 @@ const liveFindProjectFolderDecl: FunctionDeclaration = {
   ...findProjectFolderDecl,
   behavior: Behavior.NON_BLOCKING,
 };
+const diagnosePerformanceDecl: FunctionDeclaration = {
+  name: 'diagnose_performance',
+  description:
+    'Find applications causing high CPU or RAM usage, inspect system memory headroom, and return a concise performance diagnosis.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      limit: { type: Type.NUMBER, description: 'Number of top processes to return (3-20, default 8).' },
+    },
+  },
+};
+
+const networkDiagnosticsDecl: FunctionDeclaration = {
+  name: 'network_diagnostics',
+  description:
+    'Run safe non-shell network diagnostics (local interfaces, DNS lookup, HTTPS/443 TCP latency probe).',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      host: { type: Type.STRING, description: 'Hostname to test (default www.google.com).' },
+    },
+  },
+};
+
+const organizeFolderDecl: FunctionDeclaration = {
+  name: 'organize_folder',
+  description:
+    'Build a safe categorization plan to organize files inside a user folder (Documents, Images, Videos, Code, Archives, etc.). Always requires explicit user approval before moving any files.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      folderPath: { type: Type.STRING, description: 'Target folder path inside allowed user directories.' },
+    },
+    required: ['folderPath'],
+  },
+};
+
+const analyzeSpreadsheetDecl: FunctionDeclaration = {
+  name: 'analyze_spreadsheet',
+  description:
+    'Analyze a CSV or TSV spreadsheet inside allowed user directories, returning columns, row count, numeric stats (min, max, sum, avg), and preview rows.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      filePath: { type: Type.STRING, description: 'Path to the .csv or .tsv file.' },
+    },
+    required: ['filePath'],
+  },
+};
+
+const inspectPdfDecl: FunctionDeclaration = {
+  name: 'inspect_pdf',
+  description:
+    'Inspect a PDF document inside allowed user directories for validity, page estimate, metadata, and readable text snippets (flags scanned PDFs that need OCR/viewer).',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      filePath: { type: Type.STRING, description: 'Path to the .pdf file.' },
+    },
+    required: ['filePath'],
+  },
+};
+
+const planAutonomousTaskDecl: FunctionDeclaration = {
+  name: 'plan_autonomous_task',
+  description:
+    'Break a complex user goal into a structured UNDERSTAND -> PLAN -> EXECUTE -> OBSERVE -> VERIFY -> CORRECT -> COMPLETE execution plan with recommended modular tools.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      goal: { type: Type.STRING, description: 'The user objective to plan.' },
+    },
+    required: ['goal'],
+  },
+};
+
 const liveCleanupWindowsDecl: FunctionDeclaration = {
   ...cleanupWindowsDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const liveDiagnosePerformanceDecl: FunctionDeclaration = {
+  ...diagnosePerformanceDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const liveNetworkDiagnosticsDecl: FunctionDeclaration = {
+  ...networkDiagnosticsDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const liveOrganizeFolderDecl: FunctionDeclaration = {
+  ...organizeFolderDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const liveAnalyzeSpreadsheetDecl: FunctionDeclaration = {
+  ...analyzeSpreadsheetDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const liveInspectPdfDecl: FunctionDeclaration = {
+  ...inspectPdfDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const voicePcCommandDecl: FunctionDeclaration = {
+  name: 'voice_pc_command',
+  description:
+    'Execute an ordinary spoken Windows PC command instantly (open/switch app, browser search, volume/media controls, show desktop, open Windows Settings/Task Manager, open user folders, find project folder, performance check, network check, screenshot). Destructive or sensitive actions (close app, close windows, lock PC) always require explicit user approval.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      command: { type: Type.STRING, description: 'Natural voice command text to execute.' },
+    },
+    required: ['command'],
+  },
+};
+
+const livePlanAutonomousTaskDecl: FunctionDeclaration = {
+  ...planAutonomousTaskDecl,
+  behavior: Behavior.NON_BLOCKING,
+};
+const liveVoicePcCommandDecl: FunctionDeclaration = {
+  ...voicePcCommandDecl,
   behavior: Behavior.NON_BLOCKING,
 };
 
@@ -1027,9 +1160,10 @@ function buildSystemInstruction(ctx?: SoulContextPayload): string {
     '- When the user asks you to build, engineer, or create a new skill or reusable tool you do not yet have, call `auto_forge_skill` to run Stages 1-4 (understand, inspect, research, and draft a complete implementation plan) and present the plan to the user for permission at the Stage 5 Approval Gate. NEVER claim a skill is installed before the user approves the plan.',
     '- When the user asks for a countdown or focus timer, call `manage_timer`.',
     '- You have a full-body physical 3D humanoid robot body in the studio bay. When the user asks you to move, walk, run, turn, come closer, wave, sit, stand, kneel, point, or look around, call `control_robot` with the matching command.',
-    '- You can inspect the user desktop (`desktop_observe`), launch Windows apps strictly via visible Windows Start/Search GUI tools (`gui_launch_app` & `gui_tool_registry`), and execute autonomous multi-step workflows (`desktop_control`) with safety approval gates. Never use hidden Start-Process shortcuts, and never claim an app opened unless verified.',
-    '- The user can operate hands-free by speaking "approve", "approve all safe", "deny", "pause task", "resume task", "emergency stop", or "go to sleep". Safety approvals are enforced directly from the user\'s voice transcript—never claim a risky action is approved until the user confirms it.',
-    '- Keep responses sharp, grounded, natural, and free of filler pleasantries.',
+    '- You can operate the user\'s Windows PC end-to-end by voice using the fastest matching tool: `voice_pc_command` (apps, volume/media, settings, folders, show desktop, quick checks), `smart_launch_app` (any installed Windows app), `write_in_app`, `search_in_browser`, `run_powershell` (approval-gated for mutations), `manage_files`, `organize_folder` (approval-gated), `read_document_fast`, `analyze_spreadsheet`, `inspect_pdf`, `find_project_folder`, `project_coder` (backup-first, approval-gated edits), `cleanup_windows`, `diagnose_performance`, `network_diagnostics`, `screen_freeze`, `desktop_observe`, `desktop_control`, and `plan_autonomous_task`.',
+    '- Execute actions autonomously with verification (`UNDERSTAND -> PLAN -> EXECUTE -> OBSERVE -> VERIFY -> RECOVER`) instead of merely telling the user which buttons to click. Never claim an action succeeded on Windows unless the tool confirmed it, and never bypass approval gates or Windows security prompts.',
+    '- The user can operate hands-free by speaking "approve", "approve all safe", "deny", "pause task", "resume task", "freeze screen", "unfreeze screen", "emergency stop", or "go to sleep". Safety approvals are enforced directly from the user\'s voice transcript—never claim a risky action is approved until the user confirms it.',
+    '- Keep spoken replies crisp, natural, concise (1-2 sentences when confirming actions), and free of filler pleasantries.',
   ].join('\n');
 }
 
@@ -1241,6 +1375,13 @@ async function startServer() {
             readDocumentFastDecl,
             findProjectFolderDecl,
             cleanupWindowsDecl,
+            diagnosePerformanceDecl,
+            networkDiagnosticsDecl,
+            organizeFolderDecl,
+            analyzeSpreadsheetDecl,
+            inspectPdfDecl,
+            planAutonomousTaskDecl,
+            voicePcCommandDecl,
             ...dynamicDeclarations,
           ],
         },
@@ -1883,6 +2024,158 @@ async function startServer() {
               };
             }
 
+            if (callName === 'diagnose_performance') {
+              const result = await diagnosePerformanceCulprits(
+                typeof args.limit === 'number' ? args.limit : 8,
+              );
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'diagnose_performance',
+                title: `Performance Diagnosis (${result.durationMs}ms)`,
+                status: 'completed',
+                detail: result.summary,
+                output: result,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result as unknown as Record<string, unknown>,
+                },
+              };
+            }
+
+            if (callName === 'network_diagnostics') {
+              const result = await runNetworkDiagnostics(
+                typeof args.host === 'string' ? args.host : 'www.google.com',
+              );
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'network_diagnostics',
+                title: 'Network Diagnostics',
+                status: result.ok ? 'completed' : 'error',
+                detail: result.summary,
+                output: result,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result as unknown as Record<string, unknown>,
+                },
+              };
+            }
+
+            if (callName === 'organize_folder') {
+              // AI-initiated organize always produces a dry-run preview requiring explicit user approval.
+              const result = executeFolderOrganization(String(args.folderPath || ''), {
+                approved: false,
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'organize_folder',
+                title: 'Folder Organization Plan',
+                status: result.ok ? 'completed' : result.requiresApproval ? 'awaiting_approval' : 'error',
+                detail: result.requiresApproval
+                  ? result.safetyReason || 'Approval required before moving files.'
+                  : result.ok
+                    ? 'Folder already organized or empty.'
+                    : result.error || 'Could not plan folder organization.',
+                output: result,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result as unknown as Record<string, unknown>,
+                },
+              };
+            }
+
+            if (callName === 'analyze_spreadsheet') {
+              const result = analyzeSpreadsheetCsv(String(args.filePath || ''));
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'analyze_spreadsheet',
+                title: 'Analyze Spreadsheet',
+                status: result.ok ? 'completed' : 'error',
+                detail: result.summary || result.error || 'Spreadsheet analysis complete.',
+                output: result,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result as unknown as Record<string, unknown>,
+                },
+              };
+            }
+
+            if (callName === 'inspect_pdf') {
+              const result = inspectPdfBasic(String(args.filePath || ''));
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'inspect_pdf',
+                title: 'Inspect PDF Document',
+                status: result.ok ? 'completed' : 'error',
+                detail: result.note || result.error || 'PDF inspection complete.',
+                output: result,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result as unknown as Record<string, unknown>,
+                },
+              };
+            }
+
+            if (callName === 'plan_autonomous_task') {
+              const plan = buildAutonomousPlan(String(args.goal || ''));
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'plan_autonomous_task',
+                title: `Autonomous Plan (${plan.intent})`,
+                status: 'completed',
+                detail: `${plan.steps.length} phases · tools: ${plan.recommendedTools.join(', ') || 'adaptive'}`,
+                output: plan,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: plan as unknown as Record<string, unknown>,
+                },
+              };
+            }
+
+            if (callName === 'voice_pc_command') {
+              // AI-initiated voice PC commands never bypass user approval for close/lock actions.
+              const result = await executeFastVoiceCommand(String(args.command || ''), {
+                ai,
+                approved: false,
+              });
+              executionSteps.push({
+                step: stepIndex,
+                kind: 'voice_pc_command',
+                title: `Voice PC Command (${result.durationMs}ms)`,
+                status: result.ok
+                  ? 'completed'
+                  : result.requiresApproval
+                    ? 'awaiting_approval'
+                    : 'error',
+                detail: result.spokenReply || result.error || 'No matching fast command.',
+                output: result,
+              });
+              return {
+                functionResponse: {
+                  id: call.id,
+                  name: callName,
+                  response: result as unknown as Record<string, unknown>,
+                },
+              };
+            }
+
             if (callName === 'auto_forge_skill') {
               const goal = String(args.goal || '').trim();
               if (goal) {
@@ -2099,6 +2392,11 @@ async function startServer() {
     }
   });
 
+  // Bounded LRU cache for short repeated non-sensitive TTS phrases (instant ~1ms replay).
+  const ttsShortCache = new Map<string, string>();
+  const MAX_TTS_CACHE = 48;
+  const MAX_TTS_CACHE_CHARS = 140;
+
   app.post('/api/tts', async (req, res) => {
     try {
       if (!process.env.GEMINI_API_KEY || !ttsAi) {
@@ -2117,6 +2415,17 @@ async function startServer() {
 
       const allowedVoices = new Set(['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr']);
       const selectedVoice = typeof voiceName === 'string' && allowedVoices.has(voiceName) ? voiceName : 'Charon';
+      const trimmed = text.trim();
+      const cacheEligible = trimmed.length <= MAX_TTS_CACHE_CHARS;
+      const cacheKey = cacheEligible ? `${selectedVoice}::${style || ''}::${trimmed}` : '';
+      if (cacheEligible) {
+        const hit = ttsShortCache.get(cacheKey);
+        if (hit) {
+          ttsShortCache.delete(cacheKey);
+          ttsShortCache.set(cacheKey, hit);
+          return res.json({ audioBase64: hit, mimeType: 'audio/wav', cached: true });
+        }
+      }
 
       const response = await ttsAi.models.generateContent({
         model: 'gemini-3.8-flash-lite-tts',
@@ -2125,7 +2434,7 @@ async function startServer() {
             role: 'user',
             parts: [
               {
-                text: text.slice(0, 2400),
+                text: trimmed.slice(0, 2400),
                 speechMetadata: {
                   style: style || 'Calm, articulate, composed personal AI butler',
                 },
@@ -2149,9 +2458,18 @@ async function startServer() {
         return res.status(502).json({ error: 'No audio returned from speech model.' });
       }
 
+      if (cacheEligible) {
+        if (ttsShortCache.size >= MAX_TTS_CACHE) {
+          const oldest = ttsShortCache.keys().next().value;
+          if (oldest) ttsShortCache.delete(oldest);
+        }
+        ttsShortCache.set(cacheKey, base64Audio);
+      }
+
       return res.json({
         audioBase64: base64Audio,
         mimeType: 'audio/wav',
+        cached: false,
       });
     } catch (err) {
       const msg = sanitizeErrorMessage(err instanceof Error ? err.message : 'TTS generation failed.');
@@ -3020,6 +3338,97 @@ async function startServer() {
     return res.status(result.ok ? 200 : 400).json(result);
   });
 
+  // --- Modular Tool Hub, System Diagnostics, Network, Spreadsheets, PDF & Folder Organizer ---
+  app.get('/api/tools/catalog', (req, res) => {
+    const category = typeof req.query.category === 'string' ? (req.query.category as ModularToolCategory) : undefined;
+    return res.json({ ok: true, tools: listModularTools(category) });
+  });
+
+  app.post('/api/tools/plan', (req, res) => {
+    const body = (req.body || {}) as { goal?: string };
+    if (!body.goal || !String(body.goal).trim()) {
+      return res.status(400).json({ ok: false, error: 'goal is required.' });
+    }
+    return res.json({ ok: true, plan: buildAutonomousPlan(String(body.goal)) });
+  });
+
+  app.post('/api/tools/execute', async (req, res) => {
+    const body = (req.body || {}) as {
+      toolId?: string;
+      args?: Record<string, unknown>;
+      approved?: boolean;
+    };
+    if (!body.toolId) {
+      return res.status(400).json({ ok: false, error: 'toolId is required.' });
+    }
+    const result = await executeModularTool(String(body.toolId), body.args || {}, {
+      approved: body.approved === true,
+    });
+    if (result.requiresApproval) {
+      return res.status(403).json(result);
+    }
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.get('/api/system/diagnose', async (req, res) => {
+    const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 8;
+    const diagnosis = await diagnosePerformanceCulprits(limit);
+    return res.json(diagnosis);
+  });
+
+  app.post('/api/system/network-diagnostics', async (req, res) => {
+    const body = (req.body || {}) as { host?: string };
+    const result = await runNetworkDiagnostics(body.host || 'www.google.com');
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/desktop/files/organize', (req, res) => {
+    const body = (req.body || {}) as { folderPath?: string; approved?: boolean };
+    if (!body.folderPath) {
+      return res.status(400).json({ ok: false, error: 'folderPath is required.' });
+    }
+    const result = executeFolderOrganization(String(body.folderPath), {
+      approved: body.approved === true,
+    });
+    if (result.requiresApproval) {
+      return res.status(403).json(result);
+    }
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/desktop/document/spreadsheet', (req, res) => {
+    const body = (req.body || {}) as { filePath?: string; previewRows?: number };
+    if (!body.filePath) {
+      return res.status(400).json({ ok: false, error: 'filePath is required.' });
+    }
+    const result = analyzeSpreadsheetCsv(String(body.filePath), { previewRows: body.previewRows });
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/desktop/document/pdf', (req, res) => {
+    const body = (req.body || {}) as { filePath?: string };
+    if (!body.filePath) {
+      return res.status(400).json({ ok: false, error: 'filePath is required.' });
+    }
+    const result = inspectPdfBasic(String(body.filePath));
+    return res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post('/api/desktop/voice-command', async (req, res) => {
+    const body = (req.body || {}) as { command?: string; approved?: boolean };
+    if (!body.command || !String(body.command).trim()) {
+      return res.status(400).json({ ok: false, error: 'command is required.' });
+    }
+    const result = await executeFastVoiceCommand(String(body.command), {
+      ai,
+      approved: body.approved === true,
+    });
+    if (result.requiresApproval) {
+      return res.status(403).json(result);
+    }
+    return res.status(result.matched ? 200 : 200).json(result);
+  });
+
   // --- Proactive Awareness, Live PC Telemetry & Morning Briefings ---
   app.get('/api/proactive/status', async (_req, res) => {
     try {
@@ -3413,7 +3822,11 @@ async function startServer() {
   }
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 4 * 1024 * 1024,
+    perMessageDeflate: false,
+  });
 
   wss.on('error', (err) => {
     console.error('Live WebSocketServer error:', err);
@@ -3712,6 +4125,13 @@ async function startServer() {
                 liveReadDocumentFastDecl,
                 liveFindProjectFolderDecl,
                 liveCleanupWindowsDecl,
+                liveDiagnosePerformanceDecl,
+                liveNetworkDiagnosticsDecl,
+                liveOrganizeFolderDecl,
+                liveAnalyzeSpreadsheetDecl,
+                liveInspectPdfDecl,
+                livePlanAutonomousTaskDecl,
+                liveVoicePcCommandDecl,
                 ...liveDynamicDecls,
               ],
             },
@@ -3724,6 +4144,14 @@ async function startServer() {
               speechConfig: {
                 voiceConfig: {
                   prebuiltVoiceConfig: { voiceName },
+                },
+              },
+              realtimeInputConfig: {
+                automaticActivityDetection: {
+                  startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+                  endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_HIGH,
+                  prefixPaddingMs: 80,
+                  silenceDurationMs: 260,
                 },
               },
               inputAudioTranscription: {},
@@ -4251,6 +4679,113 @@ async function startServer() {
                     const result = await executeCloseUnnecessaryWindows({
                       mode,
                       keepTitles,
+                      approved: false,
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result as unknown as Record<string, unknown>,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'diagnose_performance') {
+                    const result = await diagnosePerformanceCulprits(
+                      typeof callArgs.limit === 'number' ? callArgs.limit : 8,
+                    );
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result as unknown as Record<string, unknown>,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'network_diagnostics') {
+                    const result = await runNetworkDiagnostics(
+                      typeof callArgs.host === 'string' ? callArgs.host : 'www.google.com',
+                    );
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result as unknown as Record<string, unknown>,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'organize_folder') {
+                    const result = executeFolderOrganization(String(callArgs.folderPath || ''), {
+                      approved: false,
+                    });
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result as unknown as Record<string, unknown>,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'analyze_spreadsheet') {
+                    const result = analyzeSpreadsheetCsv(String(callArgs.filePath || ''));
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result as unknown as Record<string, unknown>,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'inspect_pdf') {
+                    const result = inspectPdfBasic(String(callArgs.filePath || ''));
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: result as unknown as Record<string, unknown>,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'plan_autonomous_task') {
+                    const plan = buildAutonomousPlan(String(callArgs.goal || ''));
+                    liveSession?.sendToolResponse({
+                      functionResponses: [
+                        {
+                          id: call.id,
+                          name: callName,
+                          response: plan as unknown as Record<string, unknown>,
+                        },
+                      ],
+                    });
+                    continue;
+                  }
+
+                  if (callName === 'voice_pc_command') {
+                    const result = await executeFastVoiceCommand(String(callArgs.command || ''), {
+                      ai,
                       approved: false,
                     });
                     liveSession?.sendToolResponse({

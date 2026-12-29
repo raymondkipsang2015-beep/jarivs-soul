@@ -21,15 +21,18 @@ export function pcm16Base64ToFloat32(base64: string): Float32Array {
   } catch {
     return new Float32Array(0);
   }
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
+  const len = binary.length;
+  const count = len >> 1;
+  if (count === 0) return new Float32Array(0);
+  const bytes = new Uint8Array(count * 2);
+  for (let i = 0; i < count * 2; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  const view = new DataView(bytes.buffer);
-  const count = Math.floor(bytes.length / 2);
+  const int16 = new Int16Array(bytes.buffer, bytes.byteOffset, count);
   const out = new Float32Array(count);
+  const inv = 1 / 0x8000;
   for (let i = 0; i < count; i++) {
-    out[i] = view.getInt16(i * 2, true) / 0x8000;
+    out[i] = int16[i] * inv;
   }
   return out;
 }
@@ -58,7 +61,7 @@ export class PcmAudioPlayer {
 
   public ensureContext(): AudioContext {
     if (!this.ctx || this.ctx.state === 'closed') {
-      this.ctx = new AudioContext({ sampleRate: 24000 });
+      this.ctx = new AudioContext({ sampleRate: 24000, latencyHint: 'interactive' });
       this.analyser = this.ctx.createAnalyser();
       this.analyser.fftSize = 256;
       this.dataArray = new Uint8Array(new ArrayBuffer(this.analyser.frequencyBinCount));
@@ -69,6 +72,14 @@ export class PcmAudioPlayer {
       void this.ctx.resume();
     }
     return this.ctx;
+  }
+
+  public prewarm(): void {
+    try {
+      this.ensureContext();
+    } catch {
+      // ignore if autoplay policy blocks before gesture
+    }
   }
 
   public enqueuePcmChunk(base64: string): void {
@@ -88,8 +99,9 @@ export class PcmAudioPlayer {
     }
 
     const now = ctx.currentTime;
-    if (this.nextStartTime < now) {
-      this.nextStartTime = now + 0.02;
+    // Tight 8ms lead-time eliminates cold-buffer delay; drift clamp prevents runaway lag.
+    if (this.nextStartTime < now || this.nextStartTime - now > 0.35) {
+      this.nextStartTime = now + 0.008;
     }
     source.start(this.nextStartTime);
     this.nextStartTime += audioBuffer.duration;
